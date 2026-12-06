@@ -29,6 +29,8 @@ DESIGN appendix together):
     segments.end_s      A2 (#16)        analysis
     segments.source     A2 (#16)        analysis
     segments.centroid_hz A1 (#14)       analysis
+    segments.score      A2 (#16)        analysis
+    segments.edge       A2 (#16)        analysis
     chosen              R1 (#42)        core
 
 ``stage_versions`` itself is the registered field; its subkeys are
@@ -40,6 +42,10 @@ user-appended records use the same field with ``source="user"``.
 spectral centroid in Hz, written by A2 by averaging A1's per-frame
 centroid over the candidate window; ``None`` when not yet computed
 (old files without the key load as ``None``).
+``segments.score`` / ``segments.edge`` (registered by A2/#16):
+per-candidate recurrence score and first/last-7% edge flag written by
+A2's candidate search; ``None`` / ``False`` when not computed (old
+files without the keys load as ``None`` / ``False``).
 
 Segments are append-only records keyed, with the sidecar-level
 ``pcm_hash``, by ``(pcm_hash, start_s, end_s, source)``: a future GUI's
@@ -95,7 +101,7 @@ STAGE_VERSION_KEYS: tuple[str, ...] = (
 _SIDECAR_FIELDS = frozenset(
     {"schema", "stage_versions", "pcm_hash", "duration_s", "peaks", "segments", "chosen"}
 )
-_SEGMENT_FIELDS = frozenset({"start_s", "end_s", "source", "centroid_hz"})
+_SEGMENT_FIELDS = frozenset({"start_s", "end_s", "source", "centroid_hz", "score", "edge"})
 
 # Single machine-readable source for the field registry (see module
 # docstring table / DESIGN appendix): field -> (owning task, stage_version key).
@@ -112,6 +118,8 @@ FIELD_REGISTRY: dict[str, tuple[str, str]] = {
     "segments.end_s": ("A2 (#16)", "analysis"),
     "segments.source": ("A2 (#16)", "analysis"),
     "segments.centroid_hz": ("A1 (#14)", "analysis"),
+    "segments.score": ("A2 (#16)", "analysis"),
+    "segments.edge": ("A2 (#16)", "analysis"),
     "chosen": ("R1 (#42)", "core"),
 }
 
@@ -188,6 +196,8 @@ class Segment:
     end_s: float
     source: str = "auto"
     centroid_hz: float | None = None
+    score: float | None = None
+    edge: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -195,6 +205,8 @@ class Segment:
             "end_s": self.end_s,
             "source": self.source,
             "centroid_hz": self.centroid_hz,
+            "score": self.score,
+            "edge": self.edge,
         }
 
 
@@ -233,6 +245,8 @@ class Sidecar:
         end_s: float,
         source: str = "user",
         centroid_hz: float | None = None,
+        score: float | None = None,
+        edge: bool = False,
     ) -> Segment:
         """Append a segment record; never overwrites existing segments.
 
@@ -252,7 +266,22 @@ class Sidecar:
             centroid_value = _check_number(centroid_hz, f"{base}.centroid_hz")
             if centroid_value < 0.0:
                 raise _fail(f"{base}.centroid_hz", "negative centroid_hz")
-        segment = Segment(start_s=start, end_s=end, source=source_text, centroid_hz=centroid_value)
+        score_value: float | None = None
+        if score is not None:
+            score_value = _check_number(score, f"{base}.score")
+            if score_value < 0.0:
+                raise _fail(f"{base}.score", "negative score")
+        edge_value: object = cast(object, edge)
+        if not isinstance(edge_value, bool):
+            raise _fail(f"{base}.edge", f"expected bool, got {type(edge_value).__name__}")
+        segment = Segment(
+            start_s=start,
+            end_s=end,
+            source=source_text,
+            centroid_hz=centroid_value,
+            score=score_value,
+            edge=edge_value,
+        )
         self.segments.append(segment)
         return segment
 
@@ -323,6 +352,13 @@ class Sidecar:
                 centroid = _check_number(segment_obj.centroid_hz, f"{base}.centroid_hz")
                 if centroid < 0.0:
                     raise _fail(f"{base}.centroid_hz", "negative centroid_hz")
+            if segment_obj.score is not None:
+                score = _check_number(segment_obj.score, f"{base}.score")
+                if score < 0.0:
+                    raise _fail(f"{base}.score", "negative score")
+            edge_obj: object = cast(object, segment_obj.edge)
+            if not isinstance(edge_obj, bool):
+                raise _fail(f"{base}.edge", f"expected bool, got {type(edge_obj).__name__}")
 
         chosen: object = cast(object, self.chosen)
         if not isinstance(chosen, dict):
@@ -437,12 +473,23 @@ class Sidecar:
                 centroid_value = _check_number(centroid_raw, f"{base}.centroid_hz")
                 if centroid_value < 0.0:
                     raise _fail(f"{base}.centroid_hz", "negative centroid_hz")
+            score_raw: object = seg_map.get("score")
+            score_value: float | None = None
+            if score_raw is not None:
+                score_value = _check_number(score_raw, f"{base}.score")
+                if score_value < 0.0:
+                    raise _fail(f"{base}.score", "negative score")
+            edge_raw: object = seg_map.get("edge", False)
+            if not isinstance(edge_raw, bool):
+                raise _fail(f"{base}.edge", f"expected bool, got {type(edge_raw).__name__}")
             segments.append(
                 Segment(
                     start_s=_check_number(seg_map["start_s"], f"{base}.start_s"),
                     end_s=_check_number(seg_map["end_s"], f"{base}.end_s"),
                     source=cast(str, seg_map.get("source", "auto")),
                     centroid_hz=centroid_value,
+                    score=score_value,
+                    edge=edge_raw,
                 )
             )
 
@@ -505,9 +552,13 @@ def append_segment(
     end_s: float,
     source: str = "user",
     centroid_hz: float | None = None,
+    score: float | None = None,
+    edge: bool = False,
 ) -> Segment:
     """Append a segment to ``sidecar`` (never overwrites); returns it."""
-    return sidecar.append_segment(start_s, end_s, source=source, centroid_hz=centroid_hz)
+    return sidecar.append_segment(
+        start_s, end_s, source=source, centroid_hz=centroid_hz, score=score, edge=edge
+    )
 
 
 def _reject_constant(token: str) -> object:

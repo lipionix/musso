@@ -702,4 +702,6 @@ user-appended segment records use `segments.source` with `source="user"`.
 | segments.end_s | A2 (#16) | analysis |
 | segments.source | A2 (#16) | analysis |
 | segments.centroid_hz | A1 (#14) | analysis |
+| segments.score | A2 (#16) | analysis |
+| segments.edge | A2 (#16) | analysis |
 | chosen | R1 (#42) | core |
