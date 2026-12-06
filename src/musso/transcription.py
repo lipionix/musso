@@ -405,3 +405,352 @@ def transcribe(
         onset_frames=onset_frames,
         contour_f0=contour_f0,
     )
+
+
+# --- T2.3 (issue #25): note post-processing -> loop-ready melody line -----
+# Everything below is appended by #25; the #24 inference glue above is
+# untouched. Starter values here are calibrated by V2/V6 (DESIGN T2.x).
+
+LEAD_BAND_LOW_MIDI = 69  # lead register band, starter (#25; DESIGN T2.x)
+LEAD_BAND_HIGH_MIDI = 79  # lead register band, starter (#25; DESIGN T2.x)
+MIN_GAP_FLOOR_S = 0.03  # min-gap floor, seconds (#25)
+MIN_GAP_MEDIAN_IOI_FRACTION = 0.3  # min-gap = max(floor, fraction x median IOI) (#25)
+DOMINANT_LINE_PREDECESSOR_WINDOW = 8  # DP predecessor window k, O(n x k) (#25)
+
+
+@dataclass(frozen=True)
+class ProcessedLine:
+    """Loop-ready melody line produced by :func:`postprocess`.
+
+    - ``notes``: dominant-line notes in loop-local time (first phrase
+      note at t=0), whole-line octave-transposed, min-gap thinned.
+      Same ``NoteEvent`` shape as the input.
+    - ``phrase_len_s``: seconds from the first phrase note's onset to
+      the last phrase note's end (loop-local). Bounds only: repetition
+      to fill a loop, breath gaps and placement are R1's (#42).
+    - ``transpose_st``: the single whole-line octave shift applied to
+      every note's MIDI (always a multiple of 12).
+    - ``min_gap_s``: the min-gap actually enforced,
+      ``max(0.03, 0.3 x median IOI)`` with NO upper cap.
+    """
+
+    notes: tuple[NoteEvent, ...]
+    phrase_len_s: float
+    transpose_st: int
+    min_gap_s: float
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _dominant_line(notes: tuple[NoteEvent, ...]) -> tuple[NoteEvent, ...]:
+    """Dominant melodic line via a conf x dur x continuity DP, O(n x k).
+
+    Nodes are the notes sorted by (start, midi). An edge i -> j needs
+    ``j.start > i.start`` (strict, so polyphony at one onset contributes
+    one line note) and i among the ``DOMINANT_LINE_PREDECESSOR_WINDOW``
+    nearest predecessors of j. Continuity(i, j) in (0, 1] discounts
+    pitch leaps (per octave) and idle gaps (per median IOI); overlapping
+    predecessors get no time penalty (legato BP durations overlap).
+    ``dp[j] = conf_j x dur_j + max_i(dp[i] x continuity(i, j))``; the
+    line is the backtrack from the best chain ending at the
+    latest-starting note (among notes at that start, the highest dp).
+    Ending at the segment tail — not the global dp argmax, which
+    saturates under the continuity discount — keeps trailing notes.
+    Starter weights; calibration V2/V6.
+    """
+    import math
+
+    n = len(notes)
+    if n <= 1:
+        return notes
+    positive_iois = [
+        notes[i + 1].start - notes[i].start
+        for i in range(n - 1)
+        if notes[i + 1].start > notes[i].start
+    ]
+    scale = _median(positive_iois) if positive_iois else 0.0
+    if scale <= 0.0:
+        scale = _median([note.duration for note in notes])
+    if scale <= 0.0:
+        scale = 1.0
+
+    salience = [note.confidence * note.duration for note in notes]
+    scores = [0.0] * n
+    previous = [-1] * n
+    for j in range(n):
+        # -1.0 (below any attainable value): always link to the best
+        # predecessor when one exists, even at zero salience upstream.
+        best_value = -1.0
+        best_index = -1
+        considered = 0
+        for i in range(j - 1, -1, -1):
+            if notes[i].start >= notes[j].start:
+                continue
+            considered += 1
+            gap = notes[j].start - notes[i].end
+            continuity = math.exp(-abs(notes[j].midi - notes[i].midi) / 12.0) * math.exp(
+                -max(0.0, gap) / scale
+            )
+            value = scores[i] * continuity
+            if value > best_value:
+                best_value = value
+                best_index = i
+            if considered >= DOMINANT_LINE_PREDECESSOR_WINDOW:
+                break
+        scores[j] = salience[j] + (best_value if best_index != -1 else 0.0)
+        previous[j] = best_index
+
+    end_index = max(range(n), key=lambda idx: (notes[idx].start, scores[idx], idx))
+    line: list[NoteEvent] = []
+    cursor = end_index
+    while cursor != -1:
+        line.append(notes[cursor])
+        cursor = previous[cursor]
+    line.reverse()
+    return tuple(line)
+
+
+def _protected_line_indices(line: tuple[NoteEvent, ...]) -> set[int]:
+    """Indices thinning must not drop: repeated-note runs and phrase peaks.
+
+    Protected: every note of a run of >=3 consecutive same-MIDI notes;
+    the first pitch climax (max MIDI); the first salience climax
+    (max conf x dur); and interior local salience maxima.
+    """
+    protected: set[int] = set()
+    run_start = 0
+    for idx in range(1, len(line) + 1):
+        if idx == len(line) or line[idx].midi != line[run_start].midi:
+            if idx - run_start >= 3:
+                protected.update(range(run_start, idx))
+            run_start = idx
+    if line:
+        protected.add(max(range(len(line)), key=lambda idx: (line[idx].midi, -idx)))
+        protected.add(
+            max(
+                range(len(line)),
+                key=lambda idx: (line[idx].confidence * line[idx].duration, -idx),
+            )
+        )
+    salience = [note.confidence * note.duration for note in line]
+    for idx in range(1, len(line) - 1):
+        if salience[idx] >= salience[idx - 1] and salience[idx] >= salience[idx + 1]:
+            protected.add(idx)
+    return protected
+
+
+def _thin_to_min_gap(line: tuple[NoteEvent, ...], min_gap_s: float) -> tuple[NoteEvent, ...]:
+    """Salience thinning: enforce onset-to-onset IOI >= ``min_gap_s``.
+
+    Repeatedly drop the lowest conf x dur note of any violating
+    adjacent pair (ties drop the later note), never dropping a
+    protected note (see :func:`_protected_line_indices`) while the
+    other note is droppable; pairs of two protected notes are exempt.
+    Onset-to-onset (not end-to-onset) is the reading that keeps fast
+    legato 16ths alive: their silence gap is ~0 by construction.
+    """
+    if len(line) <= 1:
+        return line
+    protected = _protected_line_indices(line)
+    kept = list(enumerate(line))  # (line index, note)
+    while True:
+        victim_pos: int | None = None
+        victim_key: tuple[float, float, int] | None = None
+        for pos in range(len(kept) - 1):
+            left_idx, left = kept[pos]
+            right_idx, right = kept[pos + 1]
+            if right.start - left.start >= min_gap_s:
+                continue
+            if left_idx in protected and right_idx in protected:
+                continue
+            if left_idx in protected:
+                victim = pos + 1
+            elif right_idx in protected:
+                victim = pos
+            elif left.confidence * left.duration < right.confidence * right.duration:
+                victim = pos
+            else:
+                victim = pos + 1
+            note = kept[victim][1]
+            key = (note.confidence * note.duration, note.start, kept[victim][0])
+            if victim_key is None or key < victim_key:
+                victim_key = key
+                victim_pos = victim
+        if victim_pos is None:
+            return tuple(note for _, note in kept)
+        del kept[victim_pos]
+
+
+def _whole_line_octave_shift(notes: tuple[NoteEvent, ...]) -> int:
+    """One whole-line octave shift minimising total movement.
+
+    Candidates are octave shifts k x 12 for k in -4..4 plus the
+    octave-rounded band-fit shifts that would align the line's min,
+    max, or median MIDI with the band edges/centre. Cost of a shift is
+    the summed distance of shifted notes outside the band,
+    ``sum(|m - clamp(m, 69, 79)|)``: minimising it puts as much of the
+    line inside the lead register as one shift allows, without ever
+    folding notes individually (intervals and pitch classes are
+    preserved exactly). Ties go to the smaller |shift|, then the
+    smaller shift. Octave-only because register folding must not
+    retune the melody's key; key shifts are planning's job (C1).
+    """
+    import math
+
+    if not notes:
+        return 0
+    midis = [note.midi for note in notes]
+    candidates = {12 * k for k in range(-4, 5)}
+    for target in (
+        LEAD_BAND_LOW_MIDI - min(midis),
+        LEAD_BAND_HIGH_MIDI - max(midis),
+        (LEAD_BAND_LOW_MIDI + LEAD_BAND_HIGH_MIDI) // 2 - _median([float(m) for m in midis]),
+    ):
+        candidates.add(12 * math.floor(target / 12 + 0.5))
+
+    def cost(shift: int) -> int:
+        return sum(
+            abs(midi + shift - min(max(midi + shift, LEAD_BAND_LOW_MIDI), LEAD_BAND_HIGH_MIDI))
+            for midi in midis
+        )
+
+    return min(candidates, key=lambda shift: (cost(shift), abs(shift), shift))
+
+
+def _phrase_prefix_length(
+    line: tuple[NoteEvent, ...],
+    *,
+    target_phrase_len_s: float | None,
+    bar_period_s: float | None,
+    bar_phase_s: float | None,
+) -> int:
+    """Number of leading notes forming the phrase (bounds only).
+
+    Without a target the whole line is the phrase. With one, each cut
+    after note ``i`` (or no cut) is scored by |phrase_len - target|
+    plus, when a bar grid is supplied, the distance from the phrase
+    end to the nearest downbeat; ties go to the candidate preceded by
+    the largest IOI gap (notes[j].start - notes[j-1].end), then to the
+    earliest cut. R1 (#42) owns repetition/placement/breath gaps and
+    #18 owns bar-grid estimation, so the grid arrives as parameters.
+    """
+    if target_phrase_len_s is None or len(line) <= 1:
+        return len(line)
+    origin = line[0].start
+
+    def downbeat_distance(moment: float) -> float:
+        if bar_period_s is None or bar_phase_s is None:
+            return 0.0
+        rel = (moment - bar_phase_s) % bar_period_s
+        return min(rel, bar_period_s - rel)
+
+    best_count = len(line)
+    best_key: tuple[float, float, int] | None = None
+    for count in range(1, len(line) + 1):
+        phrase_end = line[count - 1].end
+        length = phrase_end - origin
+        gap_after = line[count].start - phrase_end if count < len(line) else 0.0
+        score = abs(length - target_phrase_len_s) + downbeat_distance(phrase_end)
+        key = (score, -gap_after, count)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_count = count
+    return best_count
+
+
+def postprocess(
+    notes: list[NoteEvent] | tuple[NoteEvent, ...],
+    *,
+    target_phrase_len_s: float | None = None,
+    bar_period_s: float | None = None,
+    bar_phase_s: float | None = None,
+) -> ProcessedLine:
+    """Note post-processing -> loop-ready melody line (T2.3, issue #25).
+
+    Pipeline, in order: sort by (start, midi); dominant-line DP
+    (conf x dur x continuity, O(n x k)); min-gap salience thinning
+    with ``min_gap = max(0.03, 0.3 x median IOI)`` and NO upper cap;
+    ONE whole-line octave transpose into the MIDI 69-79 lead band
+    minimising total movement (per-note folding forbidden); phrase
+    cut near ``target_phrase_len_s`` (largest IOI gap / downbeat when
+    a bar grid is supplied). Output notes are loop-local (first phrase
+    note at t=0); IOIs and durations of kept notes are preserved
+    exactly and pitches change only by the single transpose shift.
+
+    Deferred, by design: repetition to fill / breath gaps / loop
+    assembly are R1's (#42) — this task owns phrase BOUNDS only, and
+    never time-stretches. No chord snapping happens here: the input
+    is the transcribed melody (``melody_source=transcribed``), and
+    snapping belongs only to the contour->chord-tone fallback path.
+    Bar-grid estimation is #18's; pass ``bar_period_s``/``bar_phase_s``
+    (both or neither) to let the phrase cut favour downbeats.
+
+    Raises ``ValueError`` on non-finite/negative note fields or a
+    non-positive target/bar period.
+    """
+    import math
+
+    for note in notes:
+        if (
+            not math.isfinite(note.start)
+            or not math.isfinite(note.duration)
+            or not math.isfinite(note.confidence)
+            or note.duration < 0.0
+            or note.confidence < 0.0
+        ):
+            raise ValueError(f"postprocess expects finite start/duration/confidence >= 0: {note!r}")
+    if target_phrase_len_s is not None and (
+        not math.isfinite(target_phrase_len_s) or target_phrase_len_s <= 0.0
+    ):
+        raise ValueError(
+            f"target_phrase_len_s must be positive and finite: {target_phrase_len_s!r}"
+        )
+    if (bar_period_s is None) != (bar_phase_s is None):
+        raise ValueError("bar_period_s and bar_phase_s must be given together")
+    if bar_period_s is not None and (not math.isfinite(bar_period_s) or bar_period_s <= 0.0):
+        raise ValueError(f"bar_period_s must be positive and finite: {bar_period_s!r}")
+    if bar_phase_s is not None and not math.isfinite(bar_phase_s):
+        raise ValueError(f"bar_phase_s must be finite: {bar_phase_s!r}")
+
+    ordered = tuple(sorted(notes, key=lambda note: (note.start, note.midi)))
+    if not ordered:
+        return ProcessedLine(notes=(), phrase_len_s=0.0, transpose_st=0, min_gap_s=MIN_GAP_FLOOR_S)
+
+    line = _dominant_line(ordered)
+    iois = [line[i + 1].start - line[i].start for i in range(len(line) - 1)]
+    min_gap_s = (
+        max(MIN_GAP_FLOOR_S, MIN_GAP_MEDIAN_IOI_FRACTION * _median(iois))
+        if iois
+        else MIN_GAP_FLOOR_S
+    )
+    kept = _thin_to_min_gap(line, min_gap_s)
+    transpose_st = _whole_line_octave_shift(kept)
+    phrase_count = _phrase_prefix_length(
+        kept,
+        target_phrase_len_s=target_phrase_len_s,
+        bar_period_s=bar_period_s,
+        bar_phase_s=bar_phase_s,
+    )
+    phrase = kept[:phrase_count]
+    origin = phrase[0].start
+    loop_notes = tuple(
+        NoteEvent(
+            start=note.start - origin,
+            duration=note.duration,
+            midi=note.midi + transpose_st,
+            confidence=note.confidence,
+        )
+        for note in phrase
+    )
+    return ProcessedLine(
+        notes=loop_notes,
+        phrase_len_s=phrase[-1].end - origin,
+        transpose_st=transpose_st,
+        min_gap_s=min_gap_s,
+    )
