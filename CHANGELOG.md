@@ -18,6 +18,12 @@ Maintenance (manual, per version — no release automation yet):
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
+Phase 3: Transcription (milestone v0.3.0, issues #23–#28). #23–#25, #27
+and #28 shipped in 0.2.0 (see below); this release closes the milestone
+with #26.
+
 ### Added
 
 - Golden-notes regression T2.4 (#26): `tests/fixtures/bp_golden.json` holds
