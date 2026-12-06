@@ -1,0 +1,33 @@
+name: Task
+description: Agent-ready task with testable acceptance criteria
+labels: [agent-ready]
+body:
+  - type: textarea
+    id: depends
+    attributes:
+      label: Depends
+      description: Issues that must be closed first (#N), or "none".
+    validations: {required: true}
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: Exactly what to build. Name files/modules.
+    validations: {required: true}
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out of scope
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance
+      description: Verifiable criteria, ideally checkable by a command.
+      placeholder: "- [ ] `uv run pytest tests/test_x.py` passes"
+    validations: {required: true}
+  - type: textarea
+    id: verify
+    attributes:
+      label: Verify
+      description: Exact commands that prove acceptance.
+    validations: {required: true}
