@@ -41,3 +41,9 @@ Work is tracked as GitHub issues; issue #1 holds the development plan, protocol,
 - Do not add commit hooks or commitlint unless explicitly asked.
 - Commit and push only when explicitly asked. Being assigned an issue counts as asking: commit and push its branch and open a PR.
 
+### Stacked PRs
+- Prefer one integration branch over deep stacks.
+- GitHub auto-closes a PR whose base branch is deleted, and it cannot be retargeted while closed. Never use `--delete-branch` (or delete the branch) on a PR that is another open PR's base.
+- Merging a base PR: retarget each child (`gh pr edit <child> --base main`), merge `main` into the child branch, merge the child, only then delete the old base.
+- Auto-closed anyway: recreate the base at its old SHA (`git push origin <sha>:refs/heads/<base>`), reopen the PR, retarget it, then delete the base again.
+
