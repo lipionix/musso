@@ -258,7 +258,7 @@ stereo widening as default (row D-04), oversample×4 as default (08 M4 —
 ## Architecture and stack
 
 Modules (internal; `src/musso/`): `decode` (ffmpeg pipe + PCM hash),
-`cache` (XDG content-addressed store `~/.cache/musso/by-sha256/<hash>.json`
+`cache` (XDG content-addressed store `~/.cache/musso/by-pcm-hash/<hash>.json`
 + `(path,size,mtime)` fast index), `sidecar` (sole schema owner; per-stage
 version keys — analysis and transcription bump independently), `analysis`
 (hand-rolled DSP, pure array-in/dict-out, thread-safe), `transcription`
@@ -679,3 +679,26 @@ Constants (P0.8) above, each with its calibration owner (default V2
 tightens, V6 freezes). The still-unpinned gaps are listed at the end of
 that appendix with their named owners; a value without an owner is a
 spec bug — file it against P0.8, never invent it mid-task.
+
+## Appendix: Sidecar field registry (F4b/#13)
+
+Every sidecar field → owning task → stage_version key. Machine-readable
+source is `FIELD_REGISTRY` in `src/musso/sidecar.py` (mirrored in its
+module docstring). Fields are added ONLY by their owning task updating
+this registry in the same change. `stage_versions` itself is the
+registered field; its subkeys are the stage version keys, not separate
+registry fields. Nested segment fields use dotted names;
+user-appended segment records use `segments.source` with `source="user"`.
+
+| Field | Owning task | Stage_version key |
+|---|---|---|
+| schema | F4 (#12) | core |
+| stage_versions | F4 (#12) | core |
+| pcm_hash | F3 (#11) | core |
+| duration_s | F3 (#11) | core |
+| peaks | F3 (#11) | core |
+| segments | A2 (#16) | analysis |
+| segments.start_s | A2 (#16) | analysis |
+| segments.end_s | A2 (#16) | analysis |
+| segments.source | A2 (#16) | analysis |
+| chosen | R1 (#42) | core |
