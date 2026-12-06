@@ -28,6 +28,16 @@ DESIGN appendix together):
     segments.start_s    A2 (#16)        analysis
     segments.end_s      A2 (#16)        analysis
     segments.source     A2 (#16)        analysis
+    segments.centroid_hz A1 (#14)       analysis
+    tuning_cents        A3 (#17)        analysis
+    tonic               A3 (#17)        analysis
+    segments.score      A2 (#16)        analysis
+    segments.edge       A2 (#16)        analysis
+    segments.tempo_bpm  A4 (#18)        analysis
+    segments.bar_phase_s A4 (#18)       analysis
+    segments.unit_bars  A4 (#18)        analysis
+    segments.tempo_confidence A4 (#18)  analysis
+    segments.tempo_alternates_bpm A4 (#18) analysis
     chosen              R1 (#42)        core
 
 ``stage_versions`` itself is the registered field; its subkeys are
@@ -35,6 +45,35 @@ DESIGN appendix together):
 ``transcription``), not separate registry fields. Nested segment fields
 use dotted names (``segments.start_s`` etc.). ``segments.source``:
 user-appended records use the same field with ``source="user"``.
+``segments.centroid_hz`` (registered by A1/#14): per-candidate mean
+spectral centroid in Hz, written by A2 by averaging A1's per-frame
+centroid over the candidate window; ``None`` when not yet computed
+(old files without the key load as ``None``). ``tuning_cents`` and
+``tonic`` (registered by A3/#17, analysis stage): the whole-track
+tuning offset in cents (signed distance to the nearest semitone
+grid, hence in [-50, 50]) and the KS whole-track tonic estimate.
+Both are ``None`` when A3 has not run or could not define them
+(silence/empty input); files predating A3 load as ``None``. Like
+``stage_versions``, ``tonic`` itself is the registered field; its
+subkeys -- ``tonic_pc``, ``mode``, ``top2`` (two
+``{tonic_pc, mode, correlation}`` candidates, best first) and
+``margin`` (top1 minus top2 correlation) -- are not separate
+registry fields.
+(old files without the key load as ``None``).
+``segments.score`` / ``segments.edge`` (registered by A2/#16):
+per-candidate recurrence score and first/last-7% edge flag written by
+A2's candidate search; ``None`` / ``False`` when not computed (old
+files without the keys load as ``None`` / ``False``).
+``segments.tempo_bpm`` / ``bar_phase_s`` / ``unit_bars`` /
+``tempo_confidence`` / ``tempo_alternates_bpm`` (registered by
+A4/#18): the segment-local tempo + bar grid from
+:func:`musso.analysis.estimate_tempo` run on that segment —
+``bar_phase_s`` is relative to the segment start (``start_s``),
+``unit_bars`` is 4 (8 when confidence is low; the no-periodicity
+fallback is 100 bpm / 4 bars / low confidence), ``tempo_confidence``
+is in ``[0, 1]`` and ``tempo_alternates_bpm`` lists octave-alternate
+tempi. All ``None`` / ``[]`` when not yet computed (old files without
+the keys load as ``None`` / ``[]``).
 
 Segments are append-only records keyed, with the sidecar-level
 ``pcm_hash``, by ``(pcm_hash, start_s, end_s, source)``: a future GUI's
@@ -70,6 +109,8 @@ __all__ = [
     "Segment",
     "Sidecar",
     "SidecarValidationError",
+    "Tonic",
+    "TonicCandidate",
     "append_segment",
     "load",
     "load_for_hash",
@@ -88,9 +129,34 @@ STAGE_VERSION_KEYS: tuple[str, ...] = (
 )
 
 _SIDECAR_FIELDS = frozenset(
-    {"schema", "stage_versions", "pcm_hash", "duration_s", "peaks", "segments", "chosen"}
+    {
+        "schema",
+        "stage_versions",
+        "pcm_hash",
+        "duration_s",
+        "peaks",
+        "segments",
+        "chosen",
+        "tuning_cents",
+        "tonic",
+    }
 )
-_SEGMENT_FIELDS = frozenset({"start_s", "end_s", "source"})
+_TONIC_MODES = frozenset({"major", "minor"})
+_SEGMENT_FIELDS = frozenset(
+    {
+        "start_s",
+        "end_s",
+        "source",
+        "centroid_hz",
+        "score",
+        "edge",
+        "tempo_bpm",
+        "bar_phase_s",
+        "unit_bars",
+        "tempo_confidence",
+        "tempo_alternates_bpm",
+    }
+)
 
 # Single machine-readable source for the field registry (see module
 # docstring table / DESIGN appendix): field -> (owning task, stage_version key).
@@ -106,6 +172,16 @@ FIELD_REGISTRY: dict[str, tuple[str, str]] = {
     "segments.start_s": ("A2 (#16)", "analysis"),
     "segments.end_s": ("A2 (#16)", "analysis"),
     "segments.source": ("A2 (#16)", "analysis"),
+    "segments.centroid_hz": ("A1 (#14)", "analysis"),
+    "tuning_cents": ("A3 (#17)", "analysis"),
+    "tonic": ("A3 (#17)", "analysis"),
+    "segments.score": ("A2 (#16)", "analysis"),
+    "segments.edge": ("A2 (#16)", "analysis"),
+    "segments.tempo_bpm": ("A4 (#18)", "analysis"),
+    "segments.bar_phase_s": ("A4 (#18)", "analysis"),
+    "segments.unit_bars": ("A4 (#18)", "analysis"),
+    "segments.tempo_confidence": ("A4 (#18)", "analysis"),
+    "segments.tempo_alternates_bpm": ("A4 (#18)", "analysis"),
     "chosen": ("R1 (#42)", "core"),
 }
 
@@ -145,6 +221,28 @@ def _check_hash_name(value: object, path: str) -> str:
     return text
 
 
+def _check_tonic_pc(value: object, path: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _fail(path, f"expected int pitch class, got {type(value).__name__}")
+    if not 0 <= value <= 11:
+        raise _fail(path, f"pitch class {value} out of range 0..11")
+    return value
+
+
+def _check_tonic_mode(value: object, path: str) -> str:
+    mode = _check_str(value, path)
+    if mode not in _TONIC_MODES:
+        raise _fail(path, f"mode {mode!r} must be 'major' or 'minor'")
+    return mode
+
+
+def _check_correlation(value: object, path: str) -> float:
+    correlation = _check_number(value, path)
+    if not -1.0 <= correlation <= 1.0:
+        raise _fail(path, f"correlation {correlation} out of range [-1, 1]")
+    return correlation
+
+
 def _check_json_value(value: object, path: str) -> None:
     if value is None or isinstance(value, (str, bool, int)):
         return
@@ -169,6 +267,10 @@ def _default_stage_versions() -> dict[str, str]:
     return {key: "0" for key in STAGE_VERSION_KEYS}
 
 
+def _empty_tempos() -> list[float]:
+    return []
+
+
 @dataclass
 class Segment:
     """One segment record inside a sidecar.
@@ -181,9 +283,166 @@ class Segment:
     start_s: float
     end_s: float
     source: str = "auto"
+    centroid_hz: float | None = None
+    score: float | None = None
+    edge: bool = False
+    # A4 (#18) segment-local tempo/bar grid; None/[] until computed.
+    tempo_bpm: float | None = None
+    bar_phase_s: float | None = None
+    unit_bars: int | None = None
+    tempo_confidence: float | None = None
+    tempo_alternates_bpm: list[float] = field(default_factory=_empty_tempos)
 
     def to_dict(self) -> dict[str, object]:
-        return {"start_s": self.start_s, "end_s": self.end_s, "source": self.source}
+        return {
+            "start_s": self.start_s,
+            "end_s": self.end_s,
+            "source": self.source,
+            "centroid_hz": self.centroid_hz,
+            "score": self.score,
+            "edge": self.edge,
+            "tempo_bpm": self.tempo_bpm,
+            "bar_phase_s": self.bar_phase_s,
+            "unit_bars": self.unit_bars,
+            "tempo_confidence": self.tempo_confidence,
+            "tempo_alternates_bpm": list(self.tempo_alternates_bpm),
+        }
+
+
+@dataclass
+class TonicCandidate:
+    """One KS tonic candidate (A3/#17): pitch class, mode, correlation."""
+
+    tonic_pc: int
+    mode: str
+    correlation: float
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "tonic_pc": self.tonic_pc,
+            "mode": self.mode,
+            "correlation": self.correlation,
+        }
+
+
+@dataclass
+class Tonic:
+    """Whole-track tonic estimate (A3/#17) stored under ``tonic``.
+
+    ``top2`` holds the best two KS candidates, best first; the
+    top-level ``tonic_pc``/``mode`` duplicate ``top2[0]`` and
+    ``margin`` is top1 minus top2 correlation.
+    """
+
+    tonic_pc: int
+    mode: str
+    top2: tuple[TonicCandidate, TonicCandidate]
+    margin: float
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "tonic_pc": self.tonic_pc,
+            "mode": self.mode,
+            "top2": [candidate.to_dict() for candidate in self.top2],
+            "margin": self.margin,
+        }
+
+
+def _validate_tonic(value: object, path: str) -> Tonic:
+    """Validate a :class:`Tonic` held in an ``object`` view; return a clean copy."""
+    if not isinstance(value, Tonic):
+        raise _fail(path, f"expected Tonic, got {type(value).__name__}")
+    tonic_pc = _check_tonic_pc(cast(object, value.tonic_pc), f"{path}.tonic_pc")
+    mode = _check_tonic_mode(cast(object, value.mode), f"{path}.mode")
+    raw_top2: object = cast(object, value.top2)
+    if not isinstance(raw_top2, (list, tuple)):
+        raise _fail(f"{path}.top2", "expected exactly two candidates")
+    top2_items = cast("tuple[object, ...] | list[object]", raw_top2)
+    if len(top2_items) != 2:
+        raise _fail(f"{path}.top2", "expected exactly two candidates")
+    candidates: list[TonicCandidate] = []
+    for index, item in enumerate(top2_items):
+        item_path = f"{path}.top2[{index}]"
+        if not isinstance(item, TonicCandidate):
+            raise _fail(item_path, f"expected TonicCandidate, got {type(item).__name__}")
+        candidates.append(
+            TonicCandidate(
+                tonic_pc=_check_tonic_pc(cast(object, item.tonic_pc), f"{item_path}.tonic_pc"),
+                mode=_check_tonic_mode(cast(object, item.mode), f"{item_path}.mode"),
+                correlation=_check_correlation(
+                    cast(object, item.correlation), f"{item_path}.correlation"
+                ),
+            )
+        )
+    if candidates[0].correlation < candidates[1].correlation:
+        raise _fail(f"{path}.top2", "candidates must be ordered best first")
+    if (candidates[0].tonic_pc, candidates[0].mode) != (tonic_pc, mode):
+        raise _fail(path, "tonic_pc/mode must match top2[0]")
+    margin = _check_number(cast(object, value.margin), f"{path}.margin")
+    expected_margin = candidates[0].correlation - candidates[1].correlation
+    if margin < 0.0 or abs(margin - expected_margin) > 1e-9:
+        raise _fail(
+            f"{path}.margin",
+            f"margin {margin} must equal top1-top2 correlation {expected_margin}",
+        )
+    return Tonic(
+        tonic_pc=tonic_pc,
+        mode=mode,
+        top2=(candidates[0], candidates[1]),
+        margin=margin,
+    )
+
+
+def _parse_tonic(value: object, path: str) -> Tonic:
+    """Parse + validate a ``tonic`` JSON object (strict keys)."""
+    if not isinstance(value, dict):
+        raise _fail(path, f"expected JSON object, got {type(value).__name__}")
+    mapping = cast(dict[object, object], value)
+    for key in mapping:
+        if not isinstance(key, str):
+            raise _fail(path, "field names must be strings")
+    tonic_map = cast(dict[str, object], mapping)
+    for key in sorted(tonic_map):
+        if key not in {"tonic_pc", "mode", "top2", "margin"}:
+            raise _fail(f"{path}.{key}", "unknown field (schema v0)")
+    for name in ("tonic_pc", "mode", "top2", "margin"):
+        if name not in tonic_map:
+            raise _fail(f"{path}.{name}", "missing required field")
+    raw_top2 = tonic_map["top2"]
+    if not isinstance(raw_top2, list) or len(cast(list[object], raw_top2)) != 2:
+        raise _fail(f"{path}.top2", "expected a list of exactly two candidates")
+    candidates: list[TonicCandidate] = []
+    for index, item in enumerate(cast(list[object], raw_top2)):
+        item_path = f"{path}.top2[{index}]"
+        if not isinstance(item, dict):
+            raise _fail(item_path, f"expected JSON object, got {type(item).__name__}")
+        item_map_obj = cast(dict[object, object], item)
+        for key in item_map_obj:
+            if not isinstance(key, str):
+                raise _fail(item_path, "field names must be strings")
+        item_map = cast(dict[str, object], item_map_obj)
+        for key in sorted(item_map):
+            if key not in {"tonic_pc", "mode", "correlation"}:
+                raise _fail(f"{item_path}.{key}", "unknown field (schema v0)")
+        for name in ("tonic_pc", "mode", "correlation"):
+            if name not in item_map:
+                raise _fail(f"{item_path}.{name}", "missing required field")
+        candidates.append(
+            TonicCandidate(
+                tonic_pc=_check_tonic_pc(item_map["tonic_pc"], f"{item_path}.tonic_pc"),
+                mode=_check_tonic_mode(item_map["mode"], f"{item_path}.mode"),
+                correlation=_check_correlation(item_map["correlation"], f"{item_path}.correlation"),
+            )
+        )
+    return _validate_tonic(
+        Tonic(
+            tonic_pc=_check_tonic_pc(tonic_map["tonic_pc"], f"{path}.tonic_pc"),
+            mode=_check_tonic_mode(tonic_map["mode"], f"{path}.mode"),
+            top2=(candidates[0], candidates[1]),
+            margin=_check_number(tonic_map["margin"], f"{path}.margin"),
+        ),
+        path,
+    )
 
 
 def _empty_peaks() -> list[tuple[float, float]]:
@@ -214,8 +473,18 @@ class Sidecar:
     peaks: list[tuple[float, float]] = field(default_factory=_empty_peaks)
     segments: list[Segment] = field(default_factory=_empty_segments)
     chosen: dict[str, object] = field(default_factory=_empty_chosen)
+    tuning_cents: float | None = None
+    tonic: Tonic | None = None
 
-    def append_segment(self, start_s: float, end_s: float, source: str = "user") -> Segment:
+    def append_segment(
+        self,
+        start_s: float,
+        end_s: float,
+        source: str = "user",
+        centroid_hz: float | None = None,
+        score: float | None = None,
+        edge: bool = False,
+    ) -> Segment:
         """Append a segment record; never overwrites existing segments.
 
         The new record's field path (for errors) uses the index it will
@@ -229,7 +498,27 @@ class Sidecar:
         if end < start:
             raise _fail(f"{base}.end_s", "segment end before start")
         source_text = _check_str(source, f"{base}.source")
-        segment = Segment(start_s=start, end_s=end, source=source_text)
+        centroid_value: float | None = None
+        if centroid_hz is not None:
+            centroid_value = _check_number(centroid_hz, f"{base}.centroid_hz")
+            if centroid_value < 0.0:
+                raise _fail(f"{base}.centroid_hz", "negative centroid_hz")
+        score_value: float | None = None
+        if score is not None:
+            score_value = _check_number(score, f"{base}.score")
+            if score_value < 0.0:
+                raise _fail(f"{base}.score", "negative score")
+        edge_value: object = cast(object, edge)
+        if not isinstance(edge_value, bool):
+            raise _fail(f"{base}.edge", f"expected bool, got {type(edge_value).__name__}")
+        segment = Segment(
+            start_s=start,
+            end_s=end,
+            source=source_text,
+            centroid_hz=centroid_value,
+            score=score_value,
+            edge=edge_value,
+        )
         self.segments.append(segment)
         return segment
 
@@ -296,6 +585,47 @@ class Sidecar:
             if end < start:
                 raise _fail(f"{base}.end_s", "segment end before start")
             _check_str(segment_obj.source, f"{base}.source")
+            if segment_obj.centroid_hz is not None:
+                centroid = _check_number(segment_obj.centroid_hz, f"{base}.centroid_hz")
+                if centroid < 0.0:
+                    raise _fail(f"{base}.centroid_hz", "negative centroid_hz")
+            if segment_obj.score is not None:
+                score = _check_number(segment_obj.score, f"{base}.score")
+                if score < 0.0:
+                    raise _fail(f"{base}.score", "negative score")
+            edge_obj: object = cast(object, segment_obj.edge)
+            if not isinstance(edge_obj, bool):
+                raise _fail(f"{base}.edge", f"expected bool, got {type(edge_obj).__name__}")
+            if segment_obj.tempo_bpm is not None:
+                tempo = _check_number(segment_obj.tempo_bpm, f"{base}.tempo_bpm")
+                if tempo <= 0.0:
+                    raise _fail(f"{base}.tempo_bpm", "tempo_bpm must be positive")
+            if segment_obj.bar_phase_s is not None:
+                phase = _check_number(segment_obj.bar_phase_s, f"{base}.bar_phase_s")
+                if phase < 0.0:
+                    raise _fail(f"{base}.bar_phase_s", "negative bar_phase_s")
+            if segment_obj.unit_bars is not None:
+                unit: object = cast(object, segment_obj.unit_bars)
+                if isinstance(unit, bool) or not isinstance(unit, int):
+                    raise _fail(f"{base}.unit_bars", f"expected int, got {type(unit).__name__}")
+                if unit <= 0:
+                    raise _fail(f"{base}.unit_bars", "unit_bars must be positive")
+            if segment_obj.tempo_confidence is not None:
+                confidence = _check_number(segment_obj.tempo_confidence, f"{base}.tempo_confidence")
+                if not 0.0 <= confidence <= 1.0:
+                    raise _fail(f"{base}.tempo_confidence", "tempo_confidence outside [0, 1]")
+            alternates: object = cast(object, segment_obj.tempo_alternates_bpm)
+            if not isinstance(alternates, (list, tuple)):
+                raise _fail(
+                    f"{base}.tempo_alternates_bpm",
+                    f"expected list, got {type(alternates).__name__}",
+                )
+            for alt_index, alt_value in enumerate(
+                cast("tuple[object, ...] | list[object]", alternates)
+            ):
+                alt_path = f"{base}.tempo_alternates_bpm[{alt_index}]"
+                if _check_number(alt_value, alt_path) <= 0.0:
+                    raise _fail(alt_path, "alternate tempo must be positive")
 
         chosen: object = cast(object, self.chosen)
         if not isinstance(chosen, dict):
@@ -304,6 +634,15 @@ class Sidecar:
             if not isinstance(key, str):
                 raise _fail("sidecar.chosen", "object keys must be strings")
             _check_json_value(value, f"sidecar.chosen.{key}")
+
+        if self.tuning_cents is not None:
+            tuning = _check_number(self.tuning_cents, "sidecar.tuning_cents")
+            if not -50.0 <= tuning <= 50.0:
+                raise _fail("sidecar.tuning_cents", f"tuning_cents {tuning} out of range [-50, 50]")
+
+        tonic_value: object = cast(object, self.tonic)
+        if tonic_value is not None:
+            _validate_tonic(tonic_value, "sidecar.tonic")
 
     def to_dict(self) -> dict[str, object]:
         """Plain JSON types only (peaks as ``[[min, max], ...]``)."""
@@ -315,6 +654,8 @@ class Sidecar:
             "peaks": [list(row) for row in self.peaks],
             "segments": [segment.to_dict() for segment in self.segments],
             "chosen": dict(self.chosen),
+            "tuning_cents": self.tuning_cents,
+            "tonic": self.tonic.to_dict() if self.tonic is not None else None,
         }
 
     @classmethod
@@ -404,11 +745,73 @@ class Sidecar:
             for name in ("start_s", "end_s"):
                 if name not in seg_map:
                     raise _fail(f"{base}.{name}", "missing required field")
+            centroid_raw: object = seg_map.get("centroid_hz")
+            centroid_value: float | None = None
+            if centroid_raw is not None:
+                centroid_value = _check_number(centroid_raw, f"{base}.centroid_hz")
+                if centroid_value < 0.0:
+                    raise _fail(f"{base}.centroid_hz", "negative centroid_hz")
+            score_raw: object = seg_map.get("score")
+            score_value: float | None = None
+            if score_raw is not None:
+                score_value = _check_number(score_raw, f"{base}.score")
+                if score_value < 0.0:
+                    raise _fail(f"{base}.score", "negative score")
+            edge_raw: object = seg_map.get("edge", False)
+            if not isinstance(edge_raw, bool):
+                raise _fail(f"{base}.edge", f"expected bool, got {type(edge_raw).__name__}")
+            tempo_raw: object = seg_map.get("tempo_bpm")
+            tempo_value: float | None = None
+            if tempo_raw is not None:
+                tempo_value = _check_number(tempo_raw, f"{base}.tempo_bpm")
+                if tempo_value <= 0.0:
+                    raise _fail(f"{base}.tempo_bpm", "tempo_bpm must be positive")
+            phase_raw: object = seg_map.get("bar_phase_s")
+            phase_value: float | None = None
+            if phase_raw is not None:
+                phase_value = _check_number(phase_raw, f"{base}.bar_phase_s")
+                if phase_value < 0.0:
+                    raise _fail(f"{base}.bar_phase_s", "negative bar_phase_s")
+            unit_raw: object = seg_map.get("unit_bars")
+            unit_value: int | None = None
+            if unit_raw is not None:
+                if isinstance(unit_raw, bool) or not isinstance(unit_raw, int):
+                    raise _fail(f"{base}.unit_bars", f"expected int, got {type(unit_raw).__name__}")
+                if unit_raw <= 0:
+                    raise _fail(f"{base}.unit_bars", "unit_bars must be positive")
+                unit_value = unit_raw
+            confidence_raw: object = seg_map.get("tempo_confidence")
+            confidence_value: float | None = None
+            if confidence_raw is not None:
+                confidence_value = _check_number(confidence_raw, f"{base}.tempo_confidence")
+                if not 0.0 <= confidence_value <= 1.0:
+                    raise _fail(f"{base}.tempo_confidence", "tempo_confidence outside [0, 1]")
+            alternates_raw: object = seg_map.get("tempo_alternates_bpm", [])
+            if not isinstance(alternates_raw, list):
+                raise _fail(
+                    f"{base}.tempo_alternates_bpm",
+                    f"expected list, got {type(alternates_raw).__name__}",
+                )
+            alternates_value: list[float] = []
+            for alt_index, alt_value in enumerate(cast(list[object], alternates_raw)):
+                alt_path = f"{base}.tempo_alternates_bpm[{alt_index}]"
+                checked_alt = _check_number(alt_value, alt_path)
+                if checked_alt <= 0.0:
+                    raise _fail(alt_path, "alternate tempo must be positive")
+                alternates_value.append(checked_alt)
             segments.append(
                 Segment(
                     start_s=_check_number(seg_map["start_s"], f"{base}.start_s"),
                     end_s=_check_number(seg_map["end_s"], f"{base}.end_s"),
                     source=cast(str, seg_map.get("source", "auto")),
+                    centroid_hz=centroid_value,
+                    score=score_value,
+                    edge=edge_raw,
+                    tempo_bpm=tempo_value,
+                    bar_phase_s=phase_value,
+                    unit_bars=unit_value,
+                    tempo_confidence=confidence_value,
+                    tempo_alternates_bpm=alternates_value,
                 )
             )
 
@@ -416,6 +819,21 @@ class Sidecar:
         if not isinstance(chosen_value, dict):
             raise _fail("sidecar.chosen", f"expected object, got {type(chosen_value).__name__}")
         chosen = cast(dict[str, object], dict(cast(dict[object, object], chosen_value)))
+
+        # A3 fields are optional on load: files predating #17 (or with
+        # explicit nulls) load as None.
+        tuning_raw: object = fields.get("tuning_cents")
+        tuning_cents: float | None = None
+        if tuning_raw is not None:
+            tuning_cents = _check_number(tuning_raw, "sidecar.tuning_cents")
+            if not -50.0 <= tuning_cents <= 50.0:
+                raise _fail(
+                    "sidecar.tuning_cents", f"tuning_cents {tuning_cents} out of range [-50, 50]"
+                )
+        tonic_raw: object = fields.get("tonic")
+        tonic: Tonic | None = None
+        if tonic_raw is not None:
+            tonic = _parse_tonic(tonic_raw, "sidecar.tonic")
 
         sidecar = cls(
             schema=SCHEMA_VERSION,
@@ -425,6 +843,8 @@ class Sidecar:
             peaks=peaks,
             segments=segments,
             chosen=chosen,
+            tuning_cents=tuning_cents,
+            tonic=tonic,
         )
         sidecar.validate()
         return sidecar
@@ -465,9 +885,19 @@ def validate(sidecar: Sidecar) -> None:
     sidecar.validate()
 
 
-def append_segment(sidecar: Sidecar, start_s: float, end_s: float, source: str = "user") -> Segment:
+def append_segment(
+    sidecar: Sidecar,
+    start_s: float,
+    end_s: float,
+    source: str = "user",
+    centroid_hz: float | None = None,
+    score: float | None = None,
+    edge: bool = False,
+) -> Segment:
     """Append a segment to ``sidecar`` (never overwrites); returns it."""
-    return sidecar.append_segment(start_s, end_s, source=source)
+    return sidecar.append_segment(
+        start_s, end_s, source=source, centroid_hz=centroid_hz, score=score, edge=edge
+    )
 
 
 def _reject_constant(token: str) -> object:
