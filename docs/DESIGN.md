@@ -475,7 +475,7 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | BP onset threshold | 0.5 — frozen wheel default | wheel `inference.py:417` (also :500 `predict2` path) | V6 |
 | BP frame threshold | 0.3 — frozen wheel default | wheel `inference.py:418` | V6 |
 | BP minimum note length | 127.70 ms (= 11 frames at 86 fps) — frozen wheel default | wheel `inference.py:419,452` | V6 |
-| BP melodia trick | wheel `predict` default `True`; T2.2 ports contour handling verbatim and records its choice (P0.7 spike glue did NOT use it) — starter decision owed by T2.2 | wheel `inference.py:425` | V6 |
+| BP melodia trick | wheel `predict` default `True`; T2.2 ports contour handling verbatim and records its choice (P0.7 spike glue did NOT use it) — starter decision owed by T2.2 | wheel `inference.py:423` | V6 |
 | ORT threads | `intra_op_num_threads` 1 (worker and CLI) — frozen policy | #24; DESIGN §14 | V6 |
 | T2.2 acceptance recall | ≥90% pitch-class recall on generated-note fixture (onset ±50 ms); below → recorded-recall + blocked-spike, never threshold-tuned — test gate | #24 | V2 |
 | Lead register fold band | whole-line transpose ONCE into MIDI 69–79, minimising total movement; per-note folding forbidden — starter band | #25; DESIGN §7 (`TBD:T2.3` there) | V2/V6 |
