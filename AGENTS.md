@@ -22,6 +22,7 @@ Work is tracked as GitHub issues; issue #1 holds the development plan, protocol,
 
 ## Guardrails
 - Never commit audio (`*.wav`, `*.flac`, `*.mp3`) or model weights, except the pinned model path in `.gitignore`.
+- Evidence/Done lines name only the DESIGN.md hardware-floor class — never hostname, username, or personal machine specs.
 - New runtime dependency needs its own issue first.
 - Do not edit `.github/` or this file unless the issue says so.
 - Never push to `main`; never force-push.
