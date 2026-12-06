@@ -31,7 +31,7 @@ Consumers: A2 works on ``aggregated.chroma`` and averages
 import logging
 import math
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import scipy.signal  # pyright: ignore[reportMissingTypeStubs]  # scipy ships no stubs
@@ -2401,3 +2401,361 @@ def store_confidence_grid(sidecar: "Sidecar", segment: "Segment", grid: Confiden
     segment.bass_hint_agreement = grid.bass_hint_agreement
     segment.tuning_offset = grid.tuning_offset
     segment.low_tempo_confidence = grid.low_tempo_confidence
+
+
+# --- A2b: vocal self-similarity term (issue #21) ---------------------------
+# Appended after A5; A2 scoring above is untouched. A2b is a rescoring
+# wrapper (refactor-free composition): run A2, then add a vocal term per
+# candidate. It proposes no new spans and re-runs no NMS, so a span A2 did
+# not propose cannot be promoted (documented starter limitation; P0.8/V2/V6
+# own the weight and any proposal-stage change).
+#
+# Vocal sequence: an RMVPE F0 track (T2.5 ``rmvpe_contour``: median-filtered
+# F0 at 100 fps, 0 Hz = unvoiced) -> chroma-like pitch-class rows on the A2
+# aggregation grid. Window ``i`` covers ``[i*window_s, (i+1)*window_s)`` --
+# the same grid as ``AggregatedFrames`` -- and its row is the pitch-class
+# histogram (nearest MIDI, gated to the A1 MIDI 21-108 band, folded to PC)
+# over voiced frames only, normalised to sum 1. Windows with no voiced
+# frame are zero rows. ``voiced`` defaults to ``f0 > 0`` (RMVPE decode
+# already thresholds salience into 0 Hz); an explicit mask ANDs with it.
+#
+# Repeated-contour count (precise starter definition, reusing A2's run
+# machinery and constants so the vocal term is commensurate with the base
+# score): cosine SSM over the vocal rows (zero rows score 0 against
+# everything); diagonal runs are maximal lag diagonals with every step
+# >= ``RECURRENCE_THRESHOLD``, lag ``RECURRENCE_LAG_MIN_S``-
+# ``RECURRENCE_LAG_MAX_S``, run length >= ``MIN_RUN_S`` (frame counts via
+# ``window_s``, exactly as A2). A repeat of candidate ``[s, e)`` is a start
+# ``r != s`` aligned by such a run whose remaining run context from ``s``
+# covers the full candidate length ``e - s`` (forward side) or from
+# ``r = s - lag`` (backward side). Distinct repeats are thinned greedily
+# ascending to starts >= ``REPEAT_MIN_SEPARATION_S`` apart, as in A2. The
+# term added is ``weight x distinct_repeats x min(duration_s,
+# MAX_CANDIDATE_S)`` with starter ``weight`` 1.0 (DESIGN A2b; calibration
+# owner V2/V6, weight owner P0.8) -- the same units as the A2 base score,
+# where a raw count would be negligible beside base scores in the tens.
+# A candidate span containing an unvoiced window cannot repeat in full
+# (every step must pass), which is the intended chorus signature: sung
+# spans repeat, instrumental/unvoiced spans do not. Ranking after rescoring
+# is A2's (-score, start_s, start_frame); each result records its breakdown
+# (``base_score``, ``vocal_repeats``, ``vocal_term``).
+
+if TYPE_CHECKING:  # noqa: E402
+    from musso.transcription import RmvpeContour, RmvpeTranscription  # noqa: E402
+
+__all__ += [
+    "VOCAL_TERM_WEIGHT",
+    "VocalSegmentCandidate",
+    "segment_candidates_with_vocal",
+    "segment_candidates_with_vocal_from_pcm",
+    "vocal_chroma_from_f0",
+    "vocal_repeat_count",
+    "vocal_repeat_term",
+]
+
+VOCAL_TERM_WEIGHT = 1.0  # starter, DESIGN A2b (P0.8 owns, V2/V6 calibrate)
+_VOCAL_FRAME_DT_S = 0.01  # RMVPE hop 160/16000 s; duplicated, import-light (A5 precedent)
+
+
+@dataclass(frozen=True)
+class VocalSegmentCandidate:
+    """One A2 candidate plus its A2b vocal breakdown.
+
+    ``candidate`` is the untouched A2 record (its ``score`` is the base
+    score); ``score`` here is the rescored total
+    ``base_score + vocal_term``.
+    """
+
+    candidate: SegmentCandidate
+    base_score: float
+    vocal_repeats: int  # distinct repeated contours aligned to the span
+    vocal_term: float  # weight x vocal_repeats x min(duration_s, 32 s)
+
+    @property
+    def score(self) -> float:
+        """Rescored total: base A2 score plus the vocal term."""
+        return self.base_score + self.vocal_term
+
+    @property
+    def start_s(self) -> float:
+        return self.candidate.start_s
+
+    @property
+    def end_s(self) -> float:
+        return self.candidate.end_s
+
+    @property
+    def duration_s(self) -> float:
+        return self.candidate.duration_s
+
+
+def _check_vocal_weight(weight: float) -> float:
+    value = float(weight)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"weight must be finite and >= 0, got {weight!r}")
+    return value
+
+
+def vocal_chroma_from_f0(
+    f0_hz: np.ndarray,
+    *,
+    voiced: np.ndarray | None = None,
+    frame_dt_s: float = _VOCAL_FRAME_DT_S,
+    window_s: float = AGGREGATION_WINDOW_S,
+    n_windows: int | None = None,
+) -> np.ndarray:
+    """Pitch-class rows ``(n_windows, 12)`` from an F0 track (0 = unvoiced).
+
+    Frame ``k`` starts at ``k * frame_dt_s`` and lands in window
+    ``floor(k * frame_dt_s / window_s)`` -- the A2 aggregation grid, so
+    window ``i`` aligns with ``AggregatedFrames`` row ``i``. Only voiced
+    frames contribute (``f0 > 0``, ANDed with ``voiced`` when given, and
+    gated to MIDI 21-108 as in A1); each non-empty row is normalised to
+    sum 1 and empty windows stay zero. ``n_windows`` defaults to the track
+    span; a larger value zero-pads, a smaller one truncates (the rescoring
+    wrapper passes the analysis row count to force grid alignment).
+    """
+    track = np.asarray(f0_hz, dtype=np.float64)
+    if track.ndim != 1:
+        raise ValueError(f"f0_hz must be 1-D, got shape {track.shape}")
+    if not np.all(np.isfinite(track)):
+        raise ValueError("f0_hz contains non-finite values")
+    if track.size and float(np.min(track)) < 0.0:
+        raise ValueError("f0_hz must be >= 0 (0 = unvoiced)")
+    dt = float(frame_dt_s)
+    win = float(window_s)
+    if not math.isfinite(dt) or dt <= 0.0:
+        raise ValueError(f"frame_dt_s must be positive and finite, got {frame_dt_s!r}")
+    if not math.isfinite(win) or win <= 0.0:
+        raise ValueError(f"window_s must be positive and finite, got {window_s!r}")
+    mask = track > 0.0
+    if voiced is not None:
+        voice = np.asarray(voiced)
+        if voice.shape != track.shape:
+            raise ValueError(f"voiced shape {voice.shape} != f0 shape {track.shape}")
+        if np.issubdtype(voice.dtype, np.floating) and not np.all(np.isfinite(voice)):
+            raise ValueError("voiced contains non-finite values")
+        mask &= voice.astype(bool, copy=False)
+    if n_windows is None:
+        span = int(track.shape[0]) * dt
+        rows = int(math.ceil(span / win - 1e-9)) if span > 0.0 else 0
+    else:
+        if isinstance(n_windows, bool) or int(n_windows) != n_windows or int(n_windows) < 0:
+            raise ValueError(f"n_windows must be a non-negative int, got {n_windows!r}")
+        rows = int(n_windows)
+    counts = np.zeros((rows, 12), dtype=np.float64)
+    if rows and np.any(mask):
+        midi_float = 69.0 + 12.0 * np.log2(track[mask] / 440.0)
+        midi = np.rint(midi_float).astype(np.int64)
+        in_band = (midi >= CHROMA_MIDI_LOW) & (midi <= CHROMA_MIDI_HIGH)
+        frame_index = np.flatnonzero(mask)[in_band]
+        windows = np.floor(frame_index.astype(np.float64) * dt / win).astype(np.int64)
+        inside = windows < rows
+        np.add.at(counts, (windows[inside], midi[in_band][inside] % 12), 1.0)
+    totals = counts.sum(axis=1, keepdims=True)
+    return np.divide(counts, totals, out=np.zeros_like(counts), where=totals > 0.0)
+
+
+def _vocal_ssm(vocal_chroma: np.ndarray) -> np.ndarray:
+    """Cosine SSM over vocal rows (zero rows score 0 against everything)."""
+    norms = np.linalg.norm(vocal_chroma, axis=1, keepdims=True)
+    unit = np.divide(vocal_chroma, norms, out=np.zeros_like(vocal_chroma), where=norms > 0.0)
+    return unit @ unit.T
+
+
+def _vocal_repeats_from_ssm(
+    ssm: np.ndarray, start_frame: int, end_frame: int, window_s: float
+) -> int:
+    """Distinct run-aligned repeats of ``[start_frame, end_frame)``.
+
+    See the section header for the precise definition (A2 constants,
+    full-candidate-length run context, >=16 s thinning of repeat starts).
+    """
+    length = end_frame - start_frame
+    min_run_frames = _ceil_frame_count(MIN_RUN_S, window_s)
+    if length < min_run_frames:
+        return 0
+    lag_min = _ceil_frame_count(RECURRENCE_LAG_MIN_S, window_s)
+    lag_max = _floor_frame_count(RECURRENCE_LAG_MAX_S, window_s)
+    repeats: set[int] = set()
+    for lag in range(lag_min, lag_max + 1):
+        for run_start, run_length in _diagonal_runs(ssm, lag, min_run_frames):
+            run_end = run_start + run_length
+            # Forward: candidate start lies in the run with >= length
+            # context remaining; its repeat starts one lag later.
+            if run_start <= start_frame <= run_end - length:
+                repeats.add(start_frame + lag)
+            # Backward: candidate is the run's right side (its repeat
+            # starts one lag earlier, at >= run_start, with >= length of
+            # run context remaining from that repeat start).
+            if run_start + lag <= start_frame <= run_end - length + lag:
+                repeats.add(start_frame - lag)
+    distinct = 0
+    last_kept: int | None = None
+    for repeat in sorted(repeats):
+        if last_kept is None or ((repeat - last_kept) * window_s >= REPEAT_MIN_SEPARATION_S - 1e-9):
+            distinct += 1
+            last_kept = repeat
+    return distinct
+
+
+def vocal_repeat_count(
+    vocal_chroma: np.ndarray,
+    start_frame: int,
+    end_frame: int,
+    *,
+    window_s: float = AGGREGATION_WINDOW_S,
+) -> int:
+    """Distinct repeated contours aligned to a candidate span.
+
+    ``vocal_chroma`` is ``(n_windows, 12)`` on the A2 grid (see
+    :func:`vocal_chroma_from_f0`); ``[start_frame, end_frame)`` indexes it.
+    Returns 0 when the span is shorter than the A2 minimum run (8 s).
+    """
+    chroma = np.asarray(vocal_chroma, dtype=np.float64)
+    if chroma.ndim != 2 or chroma.shape[1] != 12:
+        raise ValueError(f"vocal_chroma must have shape (n_windows, 12), got {chroma.shape}")
+    if not np.all(np.isfinite(chroma)):
+        raise ValueError("vocal_chroma contains non-finite values")
+    win = float(window_s)
+    if not math.isfinite(win) or win <= 0.0:
+        raise ValueError(f"window_s must be positive and finite, got {window_s!r}")
+    start = _check_frame_index(start_frame, "start_frame")
+    end = _check_frame_index(end_frame, "end_frame")
+    if not 0 <= start < end <= int(chroma.shape[0]):
+        raise ValueError(
+            f"need 0 <= start_frame < end_frame <= {chroma.shape[0]}, got [{start}, {end})"
+        )
+    return _vocal_repeats_from_ssm(_vocal_ssm(chroma), start, end, win)
+
+
+def vocal_repeat_term(
+    f0_hz: np.ndarray,
+    start_frame: int,
+    end_frame: int,
+    *,
+    voiced: np.ndarray | None = None,
+    frame_dt_s: float = _VOCAL_FRAME_DT_S,
+    window_s: float = AGGREGATION_WINDOW_S,
+    weight: float = VOCAL_TERM_WEIGHT,
+) -> float:
+    """Weighted vocal term for one span: ``weight x repeats x min(dur, 32)``.
+
+    Pure F0-in/term-out form of the A2b definition (section header);
+    ``vocal_repeat_count`` on :func:`vocal_chroma_from_f0` output.
+    """
+    value = _check_vocal_weight(weight)
+    win = float(window_s)
+    chroma = vocal_chroma_from_f0(f0_hz, voiced=voiced, frame_dt_s=frame_dt_s, window_s=win)
+    repeats = vocal_repeat_count(chroma, start_frame, end_frame, window_s=win)
+    start = _check_frame_index(start_frame, "start_frame")
+    end = _check_frame_index(end_frame, "end_frame")
+    return float(value * repeats * min((end - start) * win, MAX_CANDIDATE_S))
+
+
+def _f0_source_parts(source: object, frame_dt_s: float | None) -> tuple[np.ndarray, float]:
+    """``(f0 track, frame_dt_s)`` from an ndarray or RMVPE contour result."""
+    source_name = type(source).__name__
+    contour: object = getattr(source, "contour", source)
+    f0: Any = getattr(contour, "f0_hz", None)
+    if f0 is None and isinstance(source, np.ndarray):
+        f0 = np.asarray(source, dtype=np.float64)  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # duck-typed source
+    if f0 is None:
+        raise TypeError(
+            "f0_source must be an F0 track array or an RMVPE contour/"
+            f"transcription result, got {source_name}"
+        )
+    if frame_dt_s is not None:
+        dt = float(frame_dt_s)
+    else:
+        dt = float(getattr(contour, "frame_dt_s", _VOCAL_FRAME_DT_S))
+    if not math.isfinite(dt) or dt <= 0.0:
+        raise ValueError(f"frame_dt_s must be positive and finite, got {dt!r}")
+    return np.asarray(f0, dtype=np.float64), dt
+
+
+def segment_candidates_with_vocal(
+    analysis: CoarseAnalysis,
+    f0_source: "np.ndarray | RmvpeContour | RmvpeTranscription",
+    *,
+    voiced: np.ndarray | None = None,
+    frame_dt_s: float | None = None,
+    weight: float = VOCAL_TERM_WEIGHT,
+) -> tuple[VocalSegmentCandidate, ...]:
+    """A2 candidates rescored with the A2b vocal term (rank order).
+
+    Composition only: runs :func:`segment_candidates` unchanged, builds
+    the vocal pitch-class sequence from ``f0_source`` (an F0 track array
+    at ``frame_dt_s`` -- default 0.01 s, the RMVPE hop -- or a T2.5
+    ``RmvpeContour``/``RmvpeTranscription``, whose own ``frame_dt_s`` is
+    then used) on the analysis aggregation grid, and adds
+    ``weight`` x the span's vocal term (section header) to each base
+    score. ``weight=0`` reproduces the base ranking exactly. Empty A2
+    output stays empty. Results carry the breakdown
+    (``base_score``/``vocal_repeats``/``vocal_term``); ranking is
+    (-score, start_s, start_frame) as in A2.
+    """
+    value = _check_vocal_weight(weight)
+    base = segment_candidates(analysis)
+    if not base:
+        return ()
+    f0, dt = _f0_source_parts(f0_source, frame_dt_s)
+    aggregated = analysis.aggregated
+    vocal = vocal_chroma_from_f0(
+        f0,
+        voiced=voiced,
+        frame_dt_s=dt,
+        window_s=aggregated.window_s,
+        n_windows=int(aggregated.chroma.shape[0]),
+    )
+    ssm = _vocal_ssm(vocal)
+    scored: list[VocalSegmentCandidate] = []
+    for candidate in base:
+        repeats = _vocal_repeats_from_ssm(
+            ssm, candidate.start_frame, candidate.end_frame, aggregated.window_s
+        )
+        term = value * repeats * min(candidate.duration_s, MAX_CANDIDATE_S)
+        scored.append(
+            VocalSegmentCandidate(
+                candidate=candidate,
+                base_score=float(candidate.score),
+                vocal_repeats=repeats,
+                vocal_term=float(term),
+            )
+        )
+    return tuple(
+        sorted(
+            scored,
+            key=lambda item: (-item.score, item.candidate.start_s, item.candidate.start_frame),
+        )
+    )
+
+
+def segment_candidates_with_vocal_from_pcm(
+    analysis: CoarseAnalysis,
+    pcm: np.ndarray,
+    *,
+    weight: float = VOCAL_TERM_WEIGHT,
+    sample_rate: int = SAMPLE_RATE,
+) -> tuple[VocalSegmentCandidate, ...]:
+    """A2 candidates rescored from raw PCM via the T2.5 RMVPE contour.
+
+    Runs :func:`musso.transcription.rmvpe_contour` (lazy import; model
+    failure there prints one stderr line and returns ``None``) and feeds
+    its contour to :func:`segment_candidates_with_vocal`. On model
+    failure every vocal term is 0 -- the base ranking is kept and a
+    warning is logged -- mirroring the transcription failure policy.
+    Bad PCM/sample-rate input raises, as in ``rmvpe_contour``.
+    """
+    if sample_rate != SAMPLE_RATE:
+        raise ValueError(f"sample_rate must be {SAMPLE_RATE}, got {sample_rate}")
+    value = _check_vocal_weight(weight)
+    from musso.transcription import rmvpe_contour  # noqa: E402  # lazy, see header
+
+    contour = rmvpe_contour(pcm, sample_rate)
+    if contour is None:
+        logger.warning(
+            "RMVPE contour unavailable; vocal term is 0 for every candidate (base ranking kept)"
+        )
+        return segment_candidates_with_vocal(analysis, np.empty(0), weight=value)
+    return segment_candidates_with_vocal(analysis, contour, weight=value)
