@@ -12,7 +12,7 @@ Work is tracked as GitHub issues; issue #1 holds the development plan, protocol,
 - All four must pass before a PR (CI runs the same).
 
 ## Layout
-- `src/musso/`: package. `tests/`: pytest. Spec: `docs/DESIGN.md` (once it exists).
+- `src/musso/`: package. `tests/`: pytest. Spec: `docs/DESIGN.md`.
 
 ## Issue workflow
 - One issue → one branch (`<issue-number>-<slug>`) → one PR whose body has `Closes #N`.
