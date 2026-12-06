@@ -18,6 +18,13 @@ Maintenance (manual, per version — no release automation yet):
 
 ## [Unreleased]
 
+### Added
+
+- Golden-notes regression T2.4 (#26): `tests/fixtures/bp_golden.json` holds
+  synthetic melody specs (expected notes = input spec, no audio);
+  `tests/test_golden_notes.py` checks `transcribe` with onset ±50 ms,
+  pitch exact, count diff ≤ max(1, ceil(0.10 × golden)); missing fixture fails.
+
 ## [0.2.0] - 2026-12-06
 
 Phase 2: Analysis (milestone v0.2.0, issues #14–#22 plus transcription
