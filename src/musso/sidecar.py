@@ -9,7 +9,32 @@ Schema v0 carries ONLY fields later stages read (DESIGN C-29): ``schema``,
 ``segment_stats``, ``transcription`` — bumped independently, so a
 transcription bump never invalidates analysis results and vice versa),
 ``pcm_hash``, ``duration_s``, decode ``peaks`` inline, ``segments[]`` and
-``chosen`` defaults. Field additions are owned by #13/F4b.
+``chosen`` defaults. Field additions are owned by #13/F4b (registry below).
+
+Field registry (F4b/#13; machine-readable source is ``FIELD_REGISTRY``
+below, mirrored as a table in ``docs/DESIGN.md`` appendix "Sidecar field
+registry"). Fields are added ONLY by their owning task updating this
+registry in the same change (``FIELD_REGISTRY`` + docstring table +
+DESIGN appendix together):
+
+    field               owning task     stage_version key
+    ------------------  --------------  -----------------
+    schema              F4 (#12)        core
+    stage_versions      F4 (#12)        core
+    pcm_hash            F3 (#11)        core
+    duration_s          F3 (#11)        core
+    peaks               F3 (#11)        core
+    segments            A2 (#16)        analysis
+    segments.start_s    A2 (#16)        analysis
+    segments.end_s      A2 (#16)        analysis
+    segments.source     A2 (#16)        analysis
+    chosen              R1 (#42)        core
+
+``stage_versions`` itself is the registered field; its subkeys are
+``STAGE_VERSION_KEYS`` (``core``, ``analysis``, ``segment_stats``,
+``transcription``), not separate registry fields. Nested segment fields
+use dotted names (``segments.start_s`` etc.). ``segments.source``:
+user-appended records use the same field with ``source="user"``.
 
 Segments are append-only records keyed, with the sidecar-level
 ``pcm_hash``, by ``(pcm_hash, start_s, end_s, source)``: a future GUI's
@@ -39,6 +64,7 @@ from typing import cast
 from musso.cache import by_pcm_hash_dir, cache_dir
 
 __all__ = [
+    "FIELD_REGISTRY",
     "SCHEMA_VERSION",
     "STAGE_VERSION_KEYS",
     "Segment",
@@ -65,6 +91,23 @@ _SIDECAR_FIELDS = frozenset(
     {"schema", "stage_versions", "pcm_hash", "duration_s", "peaks", "segments", "chosen"}
 )
 _SEGMENT_FIELDS = frozenset({"start_s", "end_s", "source"})
+
+# Single machine-readable source for the field registry (see module
+# docstring table / DESIGN appendix): field -> (owning task, stage_version key).
+# Fields are added ONLY by their owning task updating this registry in
+# the same change.
+FIELD_REGISTRY: dict[str, tuple[str, str]] = {
+    "schema": ("F4 (#12)", "core"),
+    "stage_versions": ("F4 (#12)", "core"),
+    "pcm_hash": ("F3 (#11)", "core"),
+    "duration_s": ("F3 (#11)", "core"),
+    "peaks": ("F3 (#11)", "core"),
+    "segments": ("A2 (#16)", "analysis"),
+    "segments.start_s": ("A2 (#16)", "analysis"),
+    "segments.end_s": ("A2 (#16)", "analysis"),
+    "segments.source": ("A2 (#16)", "analysis"),
+    "chosen": ("R1 (#42)", "core"),
+}
 
 
 class SidecarValidationError(ValueError):

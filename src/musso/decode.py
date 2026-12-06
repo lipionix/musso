@@ -17,11 +17,12 @@ Peaks: per-20 ms-bucket ``(min, max)`` from the same PCM, returned as a
 (≈ duration × 50 rows). Stored inline in the sidecar ``peaks`` field
 (F4, #12).
 
-Cache (interim index layout, refined by #13/F4b): ``decode_once`` stats
-the file and consults an index file ``decode-index.json`` in the cache
-dir mapping ``(abspath, size, mtime_ns) -> pcm_hash`` (+ probed
-duration). On an index hit whose PCM cache file
-``by-pcm-hash/<pcm_hash>.f32le`` exists and verifies against the indexed
+Cache (index format owned by :mod:`musso.cache`, F4b/#13): ``decode_once``
+stats the file and consults ``decode-index.json`` in the cache dir —
+via the cache module's API only — mapping
+``(abspath, size, mtime_ns) -> pcm_hash`` (+ probed duration). On an index
+hit whose PCM cache file ``by-pcm-hash/<pcm_hash>.f32le`` exists and verifies
+against the indexed
 hash, ffprobe+ffmpeg are skipped entirely and the PCM comes from the
 cache file. On a miss (or a missing or mismatching PCM cache file) the
 file is decoded, then both the PCM cache file and the index are
@@ -38,11 +39,18 @@ import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import cast
 
 import numpy as np
 
-from musso.cache import cache_dir
+from musso.cache import (
+    DecodeIndexEntry,
+    cache_dir,
+    find_decode_entry,
+    load_decode_index,
+    save_decode_index,
+    upsert_decode_entry,
+)
 
 __all__ = [
     "MIN_DURATION_S",
@@ -64,7 +72,6 @@ SILENCE_RMS_DBFS = -60.0
 MIN_DURATION_S = 6.0
 PEAK_BUCKET_SAMPLES = SAMPLE_RATE * 20 // 1000  # 441 samples = 20 ms
 
-_INDEX_FILENAME = "decode-index.json"
 _PCM_CACHE_DIRNAME = "by-pcm-hash"
 
 
@@ -94,14 +101,6 @@ class DecodeResult:
     peaks: np.ndarray
     sample_rate: int = SAMPLE_RATE
     path: str = ""
-
-
-class _IndexEntry(TypedDict):
-    path: str
-    size: int
-    mtime_ns: int
-    pcm_hash: str
-    duration_s: float
 
 
 def resolve_cache_dir() -> Path:
@@ -219,79 +218,11 @@ def _rms_dbfs(pcm: np.ndarray) -> float:
     return 20.0 * math.log10(rms)
 
 
-def _index_path(cache_dir: Path) -> Path:
-    return cache_dir / _INDEX_FILENAME
-
-
 def _pcm_cache_path(cache_dir: Path, pcm_hash: str) -> Path:
     return cache_dir / _PCM_CACHE_DIRNAME / f"{pcm_hash}.f32le"
 
 
-def _load_index(cache_dir: Path) -> list[_IndexEntry]:
-    index_path = _index_path(cache_dir)
-    if not index_path.is_file():
-        return []
-    try:
-        parsed: object = json.loads(index_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return []
-    if not isinstance(parsed, dict):
-        return []
-    entries_obj: object = cast(dict[str, object], parsed).get("entries")
-    if not isinstance(entries_obj, list):
-        return []
-    entries: list[_IndexEntry] = []
-    for item_obj in cast(list[object], entries_obj):
-        if not isinstance(item_obj, dict):
-            continue
-        item_map = cast(dict[str, object], item_obj)
-        path_obj: object = item_map.get("path")
-        size_obj: object = item_map.get("size")
-        mtime_obj: object = item_map.get("mtime_ns")
-        hash_obj: object = item_map.get("pcm_hash")
-        duration_obj: object = item_map.get("duration_s")
-        if (
-            isinstance(path_obj, str)
-            and isinstance(size_obj, int)
-            and not isinstance(size_obj, bool)
-            and isinstance(mtime_obj, int)
-            and not isinstance(mtime_obj, bool)
-            and isinstance(hash_obj, str)
-            and isinstance(duration_obj, (int, float))
-            and not isinstance(duration_obj, bool)
-        ):
-            entries.append(
-                _IndexEntry(
-                    path=path_obj,
-                    size=size_obj,
-                    mtime_ns=mtime_obj,
-                    pcm_hash=hash_obj,
-                    duration_s=float(duration_obj),
-                )
-            )
-    return entries
-
-
-def _save_index(cache_dir: Path, entries: list[_IndexEntry]) -> None:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    payload: dict[str, object] = {"entries": [dict(entry) for entry in entries]}
-    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    index_path = _index_path(cache_dir)
-    tmp_path = index_path.with_name(index_path.name + ".tmp")
-    tmp_path.write_text(text, encoding="utf-8")
-    os.replace(tmp_path, index_path)
-
-
-def _find_entry(
-    entries: list[_IndexEntry], abspath: str, size: int, mtime_ns: int
-) -> _IndexEntry | None:
-    for entry in entries:
-        if entry["path"] == abspath and entry["size"] == size and entry["mtime_ns"] == mtime_ns:
-            return entry
-    return None
-
-
-def _load_cached_pcm(cache_dir: Path, entry: _IndexEntry) -> np.ndarray | None:
+def _load_cached_pcm(cache_dir: Path, entry: DecodeIndexEntry) -> np.ndarray | None:
     pcm_path = _pcm_cache_path(cache_dir, entry["pcm_hash"])
     if not pcm_path.is_file():
         return None
@@ -306,8 +237,8 @@ def _load_cached_pcm(cache_dir: Path, entry: _IndexEntry) -> np.ndarray | None:
 
 def _store_cache(
     cache_dir: Path,
-    entries: list[_IndexEntry],
-    entry: _IndexEntry,
+    entries: list[DecodeIndexEntry],
+    entry: DecodeIndexEntry,
     raw_pcm: bytes,
 ) -> None:
     try:
@@ -316,17 +247,7 @@ def _store_cache(
         tmp_path = pcm_path.with_name(pcm_path.name + ".tmp")
         tmp_path.write_bytes(raw_pcm)
         os.replace(tmp_path, pcm_path)
-        kept = [
-            existing
-            for existing in entries
-            if not (
-                existing["path"] == entry["path"]
-                and existing["size"] == entry["size"]
-                and existing["mtime_ns"] == entry["mtime_ns"]
-            )
-        ]
-        kept.append(entry)
-        _save_index(cache_dir, kept)
+        save_decode_index(cache_dir, upsert_decode_entry(entries, entry))
     except OSError as exc:
         raise DecodeError(f"failed to write decode cache in {cache_dir}: {exc}") from exc
 
@@ -352,8 +273,8 @@ def decode_once(
         raise DecodeError(f"input is not a regular file: {abspath}")
 
     resolved_cache = Path(cache_dir) if cache_dir is not None else resolve_cache_dir()
-    entries = _load_index(resolved_cache)
-    entry = _find_entry(entries, abspath, file_stat.st_size, file_stat.st_mtime_ns)
+    entries = load_decode_index(resolved_cache)
+    entry = find_decode_entry(entries, abspath, file_stat.st_size, file_stat.st_mtime_ns)
     if entry is not None:
         cached_pcm = _load_cached_pcm(resolved_cache, entry)
         if cached_pcm is not None:
@@ -393,7 +314,7 @@ def decode_once(
     _store_cache(
         resolved_cache,
         entries,
-        _IndexEntry(
+        DecodeIndexEntry(
             path=abspath,
             size=file_stat.st_size,
             mtime_ns=file_stat.st_mtime_ns,
