@@ -4,6 +4,7 @@ Generate ambient retro loops from favorite tracks.
 
 ```
 uv sync
+uv run musso --help
 uv run pytest
 ```
 
