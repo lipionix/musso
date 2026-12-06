@@ -56,7 +56,8 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
 - Collection (≥2 inputs): one output directory `./<collection>.musso/`
   containing `master.wav` (continuous timeline), one standalone loop per
   usable track `<stem>.musso[-L1|-L0].wav`, and the manifest
-  `<collection>.musso.json`. Both master and loops always produced.
+  `<collection>.musso.json`. Master + loops both produced by default;
+  the master itself requires ≥2 fitted tracks (C-07).
 - No-clobber preflight over all targets before rendering; `-f` overwrites
   the set as a group.
 - Delivery: mono 16-bit WAV at 22050 Hz (sample-rate decision row C-30).
@@ -78,15 +79,16 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
    Segment candidates: distinct-repeat count + section structure from the
    coarse chroma; energy dominance and duration-slope penalties dropped;
    edge candidates kept and flagged (05 #3). Top-3 candidates stored in the
-   sidecar; CLI MVP uses rank-1 automatically. Root cause of the old energy
-   ranking and frame cap: conflict rows C-19/C-20.
+   sidecar; CLI MVP uses rank-1 automatically. Old energy ranking and
+   frame cap: conflict rows C-32/C-20.
 3. **Segment candidates → hook.** 8–32 s spans. Scoring adds a
    vocal-melody self-similarity term **conditionally** (08 C2): loop-based
    beats make instrumental recurrence near-uniform, so repeated sung
    contour is the chorus signal. The vocal term activates only if the
-   RMVPE spike (row D-07) triggers. Cheap lever first: transcribe top-2/3
-   candidates and pick by melody salience if the top-3 gate misses
-   (07 §5, kept).
+   RMVPE spike (row D-07) triggers. Cheap lever first (07 §5): the
+   engine may transcribe the top-3 candidates and re-pick by melody
+   salience instead of rank-1; whether salience-pick replaces rank-1 as
+   default is decided by P0.7/V2 benchmark evidence, not at runtime.
 4. **Segment-local stats from the transcription posteriorgram** (08 H4):
    PC histogram, bass root = lowest salient pitch per half-bar, and the
    contour head doubles as the contour-only fallback rung. STFT chroma is
@@ -108,12 +110,16 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
    with wrong bar length (08 C1) — row D-08.
 7. **Transcription (segment only).** Basic Pitch via vendored ONNX +
    onnxruntime, own inference/postprocess glue (06 #3; vendoring and
-   `THIRD_PARTY.md` owned by T2.1/#23). Trigger order: cheap gates first
-   (histogram/melody salience); L1/L0 tracks that cannot pass never pay
-   the transcription cost (05 stack verdict). Post-processing (05 #2, as
+   `THIRD_PARTY.md` owned by T2.1/#23). The BP inference on the chosen
+   segment is shared: its posteriorgram feeds step 4 stats and its note
+   head feeds transcription, so there is no separate "skip transcription
+   for weak tracks" saving to claim (08 H4 supersedes the 05 trigger
+   order — cheap gates now decide *which candidates* get BP, not whether
+   a chosen segment's stats exist). Post-processing (05 #2, as
    amended by 08 C1/H4): preserve inter-onset intervals; whole-line
    transpose once (per-note octave folding forbidden); register-fold the
-   whole line by octaves into the lead register band instead; min-gap =
+   whole line by octaves into the lead register band instead (band
+   numeric limits `TBD:T2.3`); min-gap =
    fraction of median IOI (starter TBD:P0.8); loop cut at phrase boundary
    + repetition to fill, never time-stretch; no chord-snapping when
    melody confidence is high (snap contour fallback only). Dual-source:
@@ -137,8 +143,8 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
    set-derived (08 H3; row C-08). Constant `NS` starter `TBD:P0.8`.
 10. **Collection plan (pure function, no audio).** Camelot-neighbour walk
     (08 H2; row C-09): each next track's target key ∈ {same, relative
-    major/minor, ±1 fifth} of the current tail key; shifts are minimal
-    (−6..+5 st circular). Anchor = first expanded input. Ordering =
+    major/minor, ±1 fifth} of the current tail key; shifts are the
+    minimal circular shift. Anchor = first expanded input. Ordering =
     greedy nearest-neighbour + 2-opt, anchor fixed at position 0, cost =
     starter weights (row C-13). Density: generic-tier bells rank-
     compressed toward the set median (max/min ≤1.8); hook density
@@ -166,15 +172,20 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
     `ebur128=peak=true` (±0.2 LU dev test); deviation >0.3 LU on fixtures
     reopens the ffmpeg-as-meter option. Median-relative levelling, trims
     applied **pre-crush**, offline re-render allowed (cheap); hiss bus
-    excluded from trim normalisation (fixed relative level). Gates
+    excluded from trim normalisation (fixed relative level). Starter
+     clamps: per-track trim ±4 dB, common gain ±6 dB (`TBD:P0.8`,
+     calibration V2). Single-track bus level target (pad+lead bus
+     excl. hiss, 05 #11): numeric target `TBD:P0.8/V2` — no source
+     freezes one (absolute LUFS targeting remains rejected). Gates
     (starter, `calibration: V2`): inter-file range ≤1.0 LU, adjacent
     ≤1.0 LU, per-join step ≤1.0 LU post-ramps (row C-05). GR rules are
     per-path (row C-04).
 13. **Outputs.** Atomic writes (tmp + `os.replace`), last-writer-wins.
     Manifest = ordered `tracks[]` in play order (the event log is a live-
     mode extension, not MVP): per track input/PCM hashes, sidecar ref,
-    segment + rung, source key, transpose, tempo (diagnostic), progression,
-    density target, register centre, `gain_db = trim_db + common_db`,
+    segment + rung, source key, transpose, tempo/bar phase (render
+    input, C-27), progression, density target, register centre, seed,
+    `gain_db = trim_db + common_db`,
     `fits` flag, status/reason (C-07). Freshness: hash mismatch → automatic
     replan/re-analysis with stderr warning; no silent stale render.
 14. **Performance gates (testable form).** Hardware floor recorded for this
@@ -213,8 +224,9 @@ Frozen timbre fingerprints (deviations only via the named fixes):
 - **Hook lead (default).** Vinyl lead recipe reused (08 H1): 
   `pulse(duty)·0.56 + tri4·0.22`, attack 8 ms, gated decay
   `tau = max(0.22, dur·0.85)`, release tau 0.075, span dur+0.25 s; echo
-  +1.5 steps pulse-only ×0.16 tau 0.14 (echo off when IOI <0.9 s is
-  automatic at phrase IOIs — starter `TBD:P0.8`); through LP
+  +1.5 steps pulse-only ×0.16 tau 0.14 (echo gating at short IOIs is a
+  starter decision, `TBD:P0.8` — the old bell-echo IOI patch dissolved
+  with H1 and does not carry over); through LP
   `2200−300·dutyIdx` dropped toward bed darkness, at bed level, no drums.
   Optional transcribed bassline on the vinyl bass voice
   (`tri4·0.65 + tri4(1.5f)·0.16`, LP 440) under the pad.
@@ -222,8 +234,9 @@ Frozen timbre fingerprints (deviations only via the named fixes):
   `tri4·0.7 + pulse(0.125)·0.2`, attack 15 ms, tau 0.42, span 1.8 s, echo
   +0.45 s tri-only ×0.28; LP 1800 Hz ×0.65. Density per C-01.
 - **Hiss.** LFSR15 clocked 7500 Hz → LP 2400 ×0.025, one continuous
-  stream per render (state-threaded across joins). No added dither
-  anywhere (row D-06).
+  stream per render (state-threaded across joins), seeded from the
+  schedule seed (05 #16: seed per schedule; exact derivation
+  `TBD:S2/P0.8`). No added dither anywhere (row D-06).
 - **Reverb.** Default-OFF spike only (bells-only wet 10–15 %, IOI-gated);
   chorus rejected outright (07 §4, unreversed by 08).
 - **Mix chain (order binding).** Pad + lead/bass buses levelled, hiss
@@ -298,7 +311,8 @@ sign-offs block any task):
 - Note pitch-class F1 ≥0.5 on ≥7/10 (mir_eval-style matcher, own
   implementation, onset tol 50 ms, pitch-class only — register is folded).
 - BPM within ±2 % (octave = fail) ≥8/10; bar-length error ±2 % ≥8/10.
-- RMVPE trigger: BP-only recall <8/10 on the C2 cell → RMVPE spike first.
+- RMVPE trigger: BP-only recall <8/10 against the hook gate above →
+  RMVPE spike first, before any torch spike (08 C2).
 - Seam/loudness/perf gates per C-05, C-14, V-tasks (#53–#60).
 
 ## Legal scope (08 M3)
@@ -351,6 +365,7 @@ classified. Owners use task IDs from GitHub issues.
 | C-29 | Sidecar location/schema | XDG cache by PCM hash, per-stage version keys, v0 = only consumed fields + decode peaks | Beside-source sidecars, single analyzer_version, ~20-field v1 (03/04) — superseded (05 #14, 07 §4) | schema owned F4/F4b |
 | C-30 | Sample rate | 22050 mono default until listening A/B; calibration diff must run at 22050 before any flip; 44100 = resample_poly upsample if a player needs it | "REPLACE 22050 with 44100" (07 §3) — superseded premature (08 M4) | A/B owned S9 |
 | C-31 | Stereo chroma | Mono 22050 decode is the only analysis input; stereo-channel chroma amendment (05 #15) explicitly dropped, not silently (07 §2). Whole-track tonic posterior (the kept half of 05 #15) applies on the mono stream | Stereo chroma pre-mixdown (05 #15) — superseded by 06 mono decode, made explicit here | resolved |
+| C-32 | Hook candidate scoring | Distinct-repeat count + section structure; energy dominance and duration-slope penalties dropped; edge candidates kept and flagged (05 #3) | Energy-rank score + slope penalty + first/last-7% exclusion (03 §Pipeline step 2) — superseded (05 #3) | resolved; calibration V2 |
 | D-01 | FLAC master | Deferral: WAV until master >100 MB, then FLAC (ffmpeg present) is the trigger (08 M8, C4/#50) | — | trigger C4 |
 | D-02 | Opus | Phase-2 export wrapper only; never default delivery (07 §4) | — | trigger phase-2 |
 | D-03 | Packaging | `uv tool install --python 3.14` kept; no pipx/AUR/frozen binary in MVP (06 #7) | — | resolved |
@@ -360,6 +375,32 @@ classified. Owners use task IDs from GitHub issues.
 | D-07 | RMVPE / Demucs / RoFormer / Essentia / SongFormer / mt3 spikes | All gated spikes with named triggers (08 C2/component table); none in MVP runtime. RMVPE first on BP recall miss; Essentia only on key/perf gate miss (+3.14 already resolved, no bump event) | — | triggers per 08 table |
 | D-08 | beat_this | Spike only if >2/10 fixtures get wrong bar length (08 C1); torch tax otherwise unjustified | — | trigger V2 |
 | D-09 | Vinyl mode | Phase-2 discrete preset (9-bit crush, its wow), no extraction rendering, no recognizability slider (03 phase order, kept) | — | phase-2 |
+
+## Appendix: Camelot wheel (P0.1-owned; consumed by C1/#47)
+
+12 positions around the circle of fifths, numbered by major tonic
+starting at C = 1. Each position holds one major key and its relative
+minor (pitch-class set identical). Neighbourhood (C-09): same key,
+relative (same position, other mode), or ±1 position (fifth) same mode
+are admissible targets; `keydist` = wheel steps (same 0,
+neighbour/relative 1). Shift between keys = minimal circular
+pitch-class difference of the tonics, range −6..+5 st by construction
+of the formula — neighbour targets never need the full range.
+
+| Pos | Major tonic (pc) | Relative minor (pc) |
+|---|---|---|
+| 1 | C (0) | A minor (9) |
+| 2 | G (7) | E minor (4) |
+| 3 | D (2) | B minor (11) |
+| 4 | A (9) | F# minor (6) |
+| 5 | E (4) | C# minor (1) |
+| 6 | B (11) | G# minor (8) |
+| 7 | F# (6) | Eb/D# minor (3) |
+| 8 | C#/Db (1) | Bb/A# minor (10) |
+| 9 | G#/Ab (8) | F minor (5) |
+| 10 | D#/Eb (3) | C minor (0) |
+| 11 | A#/Bb (10) | G minor (7) |
+| 12 | F (5) | D minor (2) |
 
 ## Glossary (binding; mirrors issue #1)
 
@@ -382,8 +423,13 @@ classified. Owners use task IDs from GitHub issues.
 
 Starter-only values awaiting P0.8 inventory / V2 tightening: density bands
 (C-01), ordering weights (C-13), outlier L1 threshold 0.8, min-gap fraction
-of median IOI, seed constant NS, loudness gates (C-05), GR starter limits
+of median IOI, seed constant NS, loudness gates (C-05), trim/common clamps
+(§12), single-track bus level target (§12), GR starter limits
 (C-04), perf gates (C-14), hook echo IOI cutoff, deviation-budget constants,
-STFT aggregation cap (C-20), confidence-grid thresholds (C-21). Each names
+STFT aggregation cap (C-20), confidence-grid thresholds (C-21), chord-morph
+duration at bar joins (§11; 1 s starter vs bar-proportional `TBD:C2`),
+seam blend width xf (Synth §Seam; `TBD:S7`), hiss seeding derivation
+(Synth §Hiss; `TBD:S2`), lead register band limits (pipeline step 7
+post-processing fold target; `TBD:T2.3`). Each names
 its owner above; a value without an owner is a spec bug — file it against
 P0.8, never invent it mid-task.
