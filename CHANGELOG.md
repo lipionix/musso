@@ -18,6 +18,45 @@ Maintenance (manual, per version — no release automation yet):
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-06
+
+Phase 1: Foundation (milestone v0.1.0, issues #10–#13).
+
+### Added
+
+- `musso --doctor` environment checks (#10, PR #75): Python range,
+  ffmpeg/ffprobe path + version (with Arch install hint),
+  numpy/scipy/onnxruntime imports, model-file check (WARN
+  `model pending T2.1` while absent, never FAIL), cache-dir writable
+  probe, CPU/RAM summary lines; per-item FAIL lines with exit 1,
+  never a traceback
+- Decode-once pipe + PCM identity (#11, PR #76): ffprobe duration,
+  pinned ffmpeg argv to mono f32le at 22050 Hz (no temp WAV),
+  `pcm_hash` = sha256 of the PCM byte stream, typed refusals
+  (<6 s, RMS < −60 dBFS near-silence, corrupt/undecodable),
+  20 ms min/max peaks from the same PCM, and a
+  `(path, size, mtime_ns) → pcm_hash` cache index + PCM cache
+  that skips re-decode on hits
+- XDG cache + minimal sidecar schema v0 (#12, PR #77): cache-dir
+  resolution in `cache.py` (`MUSSO_CACHE_DIR`, else
+  `$XDG_CACHE_HOME/musso`, else `~/.cache/musso`), sidecar
+  dataclasses with field-path validation, NaN/Inf token rejection,
+  atomic dump, `by-pcm-hash/<hash>.json` keying, per-substage
+  `stage_versions` keys, append-only segment records
+  (`source="user"`), discard-and-recompute on schema mismatch
+- Sidecar field registry + cache index ownership (#13, PR #78):
+  `FIELD_REGISTRY` in `sidecar.py` (mirrored in its docstring and
+  a DESIGN.md appendix) mapping every field to owning task and
+  stage_version key, lint-style registry tests, decode-index
+  format owned by `cache.py`, no cache eviction in MVP
+
+### Changed
+
+- CI installs ffmpeg before running tests (#76): `ubuntu-latest`
+  runners ship without ffmpeg/ffprobe, which the decode-once
+  tests require
+- Package version bumped `0.0.1` → `0.1.0` (this PR)
+
 ## [0.0.1] - 2026-12-06
 
 Phase 0: Spec & Spikes (milestone v0.0.1, issues #2–#9).
