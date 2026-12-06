@@ -38,6 +38,25 @@ DESIGN appendix together):
     segments.unit_bars  A4 (#18)        analysis
     segments.tempo_confidence A4 (#18)  analysis
     segments.tempo_alternates_bpm A4 (#18) analysis
+    segments.tempo_source A4b (#20)     analysis
+    segments.flux_tempo_bpm A4b (#20)   analysis
+    segments.notes_tempo_bpm A4b (#20)  analysis
+    segments.pc_hist    A5 (#19)        segment_stats
+    segments.bass_root_hints A5 (#19)   segment_stats
+    segments.bassline   A5 (#19)        segment_stats
+    segments.slot_weights A5 (#19)      segment_stats
+    segments.slot_energy A5 (#19)       segment_stats
+    segments.melody_confidence T2.6 (#28) transcription
+    segments.contour_f0_hz T2.6 (#28)   transcription
+    segments.contour_voiced T2.6 (#28)  transcription
+    segments.melody_source A6 (#22)     segment_stats
+    segments.harmony_source A6 (#22)    segment_stats
+    segments.rung           A6 (#22)    segment_stats
+    segments.contour_voiced_fraction A6 (#22) segment_stats
+    segments.tonic_margin   A6 (#22)    segment_stats
+    segments.bass_hint_agreement A6 (#22) segment_stats
+    segments.tuning_offset  A6 (#22)    segment_stats
+    segments.low_tempo_confidence A6 (#22) segment_stats
     chosen              R1 (#42)        core
 
 ``stage_versions`` itself is the registered field; its subkeys are
@@ -74,6 +93,58 @@ fallback is 100 bpm / 4 bars / low confidence), ``tempo_confidence``
 is in ``[0, 1]`` and ``tempo_alternates_bpm`` lists octave-alternate
 tempi. All ``None`` / ``[]`` when not yet computed (old files without
 the keys load as ``None`` / ``[]``).
+``segments.tempo_source`` / ``flux_tempo_bpm`` / ``notes_tempo_bpm``
+(registered by A4b/#20): refinement provenance written by
+:func:`musso.analysis.store_refined_tempo` -- which estimate won
+(``"flux"`` = A4 flux, ``"notes"`` = note-onset refinement replacing
+tempo/unit/phase) and both candidate tempi (``notes_tempo_bpm`` is
+``None`` when no notes estimate existed). All ``None`` when A4b has
+not run (old files without the keys load as ``None``).
+``segments.pc_hist`` / ``bass_root_hints`` / ``bassline`` /
+``slot_weights`` / ``slot_energy`` (registered by A5/#19,
+``segment_stats`` stage): segment-local stats from
+:func:`musso.analysis.segment_stats` — tuning-shifted PC histogram
+(12 values), per-half-bar bass-root PC hints (``null`` when silent;
+R1 merges these into bar slots), extracted bassline
+``[[start_s, duration_s, midi], ...]``, and per-bar-slot
+change-strength weights / mean posteriorgram energy. All ``None``
+when not yet computed (old files without the keys load as ``None``).
+``segments.melody_confidence`` / ``segments.contour_f0_hz`` /
+``segments.contour_voiced`` (registered by T2.6/#28, transcription
+stage): per-segment melody confidence in [0, 1]
+(:func:`musso.transcription.melody_confidence`) and the persisted BP
+contour head (:func:`musso.transcription.contour_to_sidecar`) — f0
+per frame rounded to 1 decimal Hz plus a voiced flag per frame
+(~86 fps x 32 s ~ 2.8k values per list). The stage key is
+``transcription``, not ``segment_stats``: both fields are direct
+products of the BP transcription stage (T2.6 consumes
+``Transcription`` output), so bumping ``transcription`` invalidates
+exactly them; ``segment_stats`` is A5/#19's stage, which derives
+statistics FROM the posteriorgram later and does not own the raw
+contour or its confidence. ``melody_confidence`` is ``None``, and
+the contour pair ``None``, when T2.6 has not run (old files without
+the keys load as ``None``); the contour pair is both-or-neither
+with equal lengths.
+``segments.melody_source`` / ``harmony_source`` / ``rung`` and the
+raw-score/flag snapshots ``contour_voiced_fraction`` /
+``tonic_margin`` / ``bass_hint_agreement`` / ``tuning_offset`` /
+``low_tempo_confidence`` (registered by A6/#22, ``segment_stats``
+stage): the 2-D confidence grid output from
+:func:`musso.analysis.confidence_grid`. The stage key is
+``segment_stats``, not ``analysis``: like A5 the grid is a
+segment-local derivation FROM already-stored upstream products
+(T2.6 confidence/contour, A3 tonic margin, A5 bass hints), so
+bumping ``segment_stats`` invalidates exactly it, while bumping
+``analysis`` would needlessly discard whole-track A1-A4 work and
+bumping ``transcription`` would discard the BP products the grid
+merely reads. Vocabularies: melody_source in {transcribed,
+contour, chord-tone}, harmony_source in {fitted, detected, drone},
+rung in {L2, L1, L0}; raw scores are None when their upstream
+stage has not run. ``tuning_offset`` / ``low_tempo_confidence``
+are grid-time flag snapshots (defaults False on old files); the
+edge flag snapshot stays in the pre-existing ``segments.edge``
+(A2) and the raw melody score in ``segments.melody_confidence``
+(T2.6) -- A6 duplicates neither.
 
 Segments are append-only records keyed, with the sidecar-level
 ``pcm_hash``, by ``(pcm_hash, start_s, end_s, source)``: a future GUI's
@@ -142,6 +213,10 @@ _SIDECAR_FIELDS = frozenset(
     }
 )
 _TONIC_MODES = frozenset({"major", "minor"})
+_TEMPO_SOURCES = frozenset({"flux", "notes"})
+_MELODY_SOURCES = frozenset({"transcribed", "contour", "chord-tone"})
+_HARMONY_SOURCES = frozenset({"fitted", "detected", "drone"})
+_RUNGS = frozenset({"L2", "L1", "L0"})
 _SEGMENT_FIELDS = frozenset(
     {
         "start_s",
@@ -155,6 +230,25 @@ _SEGMENT_FIELDS = frozenset(
         "unit_bars",
         "tempo_confidence",
         "tempo_alternates_bpm",
+        "tempo_source",
+        "flux_tempo_bpm",
+        "notes_tempo_bpm",
+        "pc_hist",
+        "bass_root_hints",
+        "bassline",
+        "slot_weights",
+        "slot_energy",
+        "melody_confidence",
+        "contour_f0_hz",
+        "contour_voiced",
+        "melody_source",
+        "harmony_source",
+        "rung",
+        "contour_voiced_fraction",
+        "tonic_margin",
+        "bass_hint_agreement",
+        "tuning_offset",
+        "low_tempo_confidence",
     }
 )
 
@@ -182,6 +276,25 @@ FIELD_REGISTRY: dict[str, tuple[str, str]] = {
     "segments.unit_bars": ("A4 (#18)", "analysis"),
     "segments.tempo_confidence": ("A4 (#18)", "analysis"),
     "segments.tempo_alternates_bpm": ("A4 (#18)", "analysis"),
+    "segments.tempo_source": ("A4b (#20)", "analysis"),
+    "segments.flux_tempo_bpm": ("A4b (#20)", "analysis"),
+    "segments.notes_tempo_bpm": ("A4b (#20)", "analysis"),
+    "segments.pc_hist": ("A5 (#19)", "segment_stats"),
+    "segments.bass_root_hints": ("A5 (#19)", "segment_stats"),
+    "segments.bassline": ("A5 (#19)", "segment_stats"),
+    "segments.slot_weights": ("A5 (#19)", "segment_stats"),
+    "segments.slot_energy": ("A5 (#19)", "segment_stats"),
+    "segments.melody_confidence": ("T2.6 (#28)", "transcription"),
+    "segments.contour_f0_hz": ("T2.6 (#28)", "transcription"),
+    "segments.contour_voiced": ("T2.6 (#28)", "transcription"),
+    "segments.melody_source": ("A6 (#22)", "segment_stats"),
+    "segments.harmony_source": ("A6 (#22)", "segment_stats"),
+    "segments.rung": ("A6 (#22)", "segment_stats"),
+    "segments.contour_voiced_fraction": ("A6 (#22)", "segment_stats"),
+    "segments.tonic_margin": ("A6 (#22)", "segment_stats"),
+    "segments.bass_hint_agreement": ("A6 (#22)", "segment_stats"),
+    "segments.tuning_offset": ("A6 (#22)", "segment_stats"),
+    "segments.low_tempo_confidence": ("A6 (#22)", "segment_stats"),
     "chosen": ("R1 (#42)", "core"),
 }
 
@@ -243,6 +356,66 @@ def _check_correlation(value: object, path: str) -> float:
     return correlation
 
 
+def _check_nonneg_float_list(value: object, path: str) -> list[float]:
+    if not isinstance(value, (list, tuple)):
+        raise _fail(path, f"expected list, got {type(value).__name__}")
+    items = cast("tuple[object, ...] | list[object]", value)
+    out: list[float] = []
+    for index, item in enumerate(items):
+        checked = _check_number(item, f"{path}[{index}]")
+        if checked < 0.0:
+            raise _fail(f"{path}[{index}]", "negative value")
+        out.append(checked)
+    return out
+
+
+def _check_pc_hist(value: object, path: str) -> list[float]:
+    checked = _check_nonneg_float_list(value, path)
+    if len(checked) != 12:
+        raise _fail(path, f"pc_hist must have 12 values, got {len(checked)}")
+    return checked
+
+
+def _check_bass_hints(value: object, path: str) -> list[int | None]:
+    if not isinstance(value, (list, tuple)):
+        raise _fail(path, f"expected list, got {type(value).__name__}")
+    items = cast("tuple[object, ...] | list[object]", value)
+    out: list[int | None] = []
+    for index, item in enumerate(items):
+        if item is None:
+            out.append(None)
+            continue
+        out.append(_check_tonic_pc(item, f"{path}[{index}]"))
+    return out
+
+
+def _check_bassline(value: object, path: str) -> list[list[float | int]]:
+    if not isinstance(value, (list, tuple)):
+        raise _fail(path, f"expected list, got {type(value).__name__}")
+    rows = cast("tuple[object, ...] | list[object]", value)
+    out: list[list[float | int]] = []
+    for index, row in enumerate(rows):
+        row_path = f"{path}[{index}]"
+        if not isinstance(row, (list, tuple)):
+            raise _fail(row_path, "expected [start_s, duration_s, midi] triple")
+        triple = cast("tuple[object, ...] | list[object]", row)
+        if len(triple) != 3:
+            raise _fail(row_path, "expected [start_s, duration_s, midi] triple")
+        start = _check_number(triple[0], f"{row_path}[0]")
+        duration = _check_number(triple[1], f"{row_path}[1]")
+        midi_obj: object = triple[2]
+        if isinstance(midi_obj, bool) or not isinstance(midi_obj, int):
+            raise _fail(f"{row_path}[2]", f"expected int midi, got {type(midi_obj).__name__}")
+        if start < 0.0:
+            raise _fail(f"{row_path}[0]", "negative start_s")
+        if duration <= 0.0:
+            raise _fail(f"{row_path}[1]", "duration_s must be positive")
+        if not 0 <= midi_obj <= 127:
+            raise _fail(f"{row_path}[2]", "midi out of range 0..127")
+        out.append([start, duration, midi_obj])
+    return out
+
+
 def _check_json_value(value: object, path: str) -> None:
     if value is None or isinstance(value, (str, bool, int)):
         return
@@ -261,6 +434,38 @@ def _check_json_value(value: object, path: str) -> None:
             _check_json_value(item, f"{path}.{key}")
         return
     raise _fail(path, f"unsupported JSON value type {type(value).__name__}")
+
+
+def _validate_segment_contour(
+    f0_obj: object, voiced_obj: object, base: str
+) -> tuple[list[float], list[bool]]:
+    """Validate a T2.6 contour pair; return clean list copies."""
+    if not isinstance(f0_obj, (list, tuple)):
+        raise _fail(f"{base}.contour_f0_hz", f"expected list, got {type(f0_obj).__name__}")
+    if not isinstance(voiced_obj, (list, tuple)):
+        raise _fail(f"{base}.contour_voiced", f"expected list, got {type(voiced_obj).__name__}")
+    f0_items = cast("tuple[object, ...] | list[object]", f0_obj)
+    voiced_items = cast("tuple[object, ...] | list[object]", voiced_obj)
+    if len(f0_items) != len(voiced_items):
+        raise _fail(
+            base,
+            f"contour_f0_hz/contour_voiced length mismatch: {len(f0_items)} != {len(voiced_items)}",
+        )
+    f0_hz: list[float] = []
+    for index, value in enumerate(f0_items):
+        number = _check_number(value, f"{base}.contour_f0_hz[{index}]")
+        if number < 0.0:
+            raise _fail(f"{base}.contour_f0_hz[{index}]", "negative contour f0")
+        f0_hz.append(number)
+    voiced: list[bool] = []
+    for index, value in enumerate(voiced_items):
+        if not isinstance(value, bool):
+            raise _fail(
+                f"{base}.contour_voiced[{index}]",
+                f"expected bool, got {type(value).__name__}",
+            )
+        voiced.append(value)
+    return (f0_hz, voiced)
 
 
 def _default_stage_versions() -> dict[str, str]:
@@ -292,6 +497,30 @@ class Segment:
     unit_bars: int | None = None
     tempo_confidence: float | None = None
     tempo_alternates_bpm: list[float] = field(default_factory=_empty_tempos)
+    # A4b (#20) refinement provenance; None until refinement ran.
+    tempo_source: str | None = None
+    flux_tempo_bpm: float | None = None
+    notes_tempo_bpm: float | None = None
+    # A5 (#19) segment stats; None until computed.
+    pc_hist: list[float] | None = None
+    bass_root_hints: list[int | None] | None = None
+    bassline: list[list[float | int]] | None = None
+    slot_weights: list[float] | None = None
+    slot_energy: list[float] | None = None
+    # T2.6 (#28) BP-transcription products; None until computed. The
+    # contour pair is both-or-neither (see module docstring).
+    melody_confidence: float | None = None
+    contour_f0_hz: list[float] | None = None
+    contour_voiced: list[bool] | None = None
+    # A6 (#22) 2-D confidence grid; None/False until computed.
+    melody_source: str | None = None
+    harmony_source: str | None = None
+    rung: str | None = None
+    contour_voiced_fraction: float | None = None
+    tonic_margin: float | None = None
+    bass_hint_agreement: float | None = None
+    tuning_offset: bool = False
+    low_tempo_confidence: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -306,6 +535,31 @@ class Segment:
             "unit_bars": self.unit_bars,
             "tempo_confidence": self.tempo_confidence,
             "tempo_alternates_bpm": list(self.tempo_alternates_bpm),
+            "tempo_source": self.tempo_source,
+            "flux_tempo_bpm": self.flux_tempo_bpm,
+            "notes_tempo_bpm": self.notes_tempo_bpm,
+            "pc_hist": list(self.pc_hist) if self.pc_hist is not None else None,
+            "bass_root_hints": (
+                list(self.bass_root_hints) if self.bass_root_hints is not None else None
+            ),
+            "bassline": (
+                [list(row) for row in self.bassline] if self.bassline is not None else None
+            ),
+            "slot_weights": (list(self.slot_weights) if self.slot_weights is not None else None),
+            "slot_energy": list(self.slot_energy) if self.slot_energy is not None else None,
+            "melody_confidence": self.melody_confidence,
+            "contour_f0_hz": (list(self.contour_f0_hz) if self.contour_f0_hz is not None else None),
+            "contour_voiced": (
+                list(self.contour_voiced) if self.contour_voiced is not None else None
+            ),
+            "melody_source": self.melody_source,
+            "harmony_source": self.harmony_source,
+            "rung": self.rung,
+            "contour_voiced_fraction": self.contour_voiced_fraction,
+            "tonic_margin": self.tonic_margin,
+            "bass_hint_agreement": self.bass_hint_agreement,
+            "tuning_offset": self.tuning_offset,
+            "low_tempo_confidence": self.low_tempo_confidence,
         }
 
 
@@ -626,6 +880,81 @@ class Sidecar:
                 alt_path = f"{base}.tempo_alternates_bpm[{alt_index}]"
                 if _check_number(alt_value, alt_path) <= 0.0:
                     raise _fail(alt_path, "alternate tempo must be positive")
+            if segment_obj.tempo_source is not None:
+                source_text = _check_str(segment_obj.tempo_source, f"{base}.tempo_source")
+                if source_text not in _TEMPO_SOURCES:
+                    raise _fail(
+                        f"{base}.tempo_source",
+                        f"tempo_source must be 'flux' or 'notes', got {source_text!r}",
+                    )
+            for tempo_name, tempo_value in (
+                ("flux_tempo_bpm", segment_obj.flux_tempo_bpm),
+                ("notes_tempo_bpm", segment_obj.notes_tempo_bpm),
+            ):
+                if tempo_value is not None:
+                    checked = _check_number(tempo_value, f"{base}.{tempo_name}")
+                    if checked <= 0.0:
+                        raise _fail(f"{base}.{tempo_name}", f"{tempo_name} must be positive")
+            if segment_obj.pc_hist is not None:
+                _check_pc_hist(segment_obj.pc_hist, f"{base}.pc_hist")
+            if segment_obj.bass_root_hints is not None:
+                _check_bass_hints(segment_obj.bass_root_hints, f"{base}.bass_root_hints")
+            if segment_obj.bassline is not None:
+                _check_bassline(segment_obj.bassline, f"{base}.bassline")
+            if segment_obj.slot_weights is not None:
+                _check_nonneg_float_list(segment_obj.slot_weights, f"{base}.slot_weights")
+            if segment_obj.slot_energy is not None:
+                _check_nonneg_float_list(segment_obj.slot_energy, f"{base}.slot_energy")
+            if segment_obj.melody_confidence is not None:
+                melody_confidence = _check_number(
+                    segment_obj.melody_confidence, f"{base}.melody_confidence"
+                )
+                if not 0.0 <= melody_confidence <= 1.0:
+                    raise _fail(
+                        f"{base}.melody_confidence",
+                        "melody_confidence outside [0, 1]",
+                    )
+            contour_f0_obj: object = cast(object, segment_obj.contour_f0_hz)
+            contour_voiced_obj: object = cast(object, segment_obj.contour_voiced)
+            if (contour_f0_obj is None) != (contour_voiced_obj is None):
+                raise _fail(
+                    base,
+                    "contour_f0_hz and contour_voiced must be both set or both None",
+                )
+            if contour_f0_obj is not None and contour_voiced_obj is not None:
+                _validate_segment_contour(contour_f0_obj, contour_voiced_obj, base)
+            for vocab_name, vocab_value, vocab in (
+                ("melody_source", segment_obj.melody_source, _MELODY_SOURCES),
+                ("harmony_source", segment_obj.harmony_source, _HARMONY_SOURCES),
+                ("rung", segment_obj.rung, _RUNGS),
+            ):
+                if vocab_value is not None:
+                    vocab_text = _check_str(vocab_value, f"{base}.{vocab_name}")
+                    if vocab_text not in vocab:
+                        raise _fail(
+                            f"{base}.{vocab_name}",
+                            f"{vocab_name} must be one of {sorted(vocab)}, got {vocab_text!r}",
+                        )
+            for score_name, score_value in (
+                ("contour_voiced_fraction", segment_obj.contour_voiced_fraction),
+                ("bass_hint_agreement", segment_obj.bass_hint_agreement),
+            ):
+                if score_value is not None:
+                    checked_score = _check_number(score_value, f"{base}.{score_name}")
+                    if not 0.0 <= checked_score <= 1.0:
+                        raise _fail(f"{base}.{score_name}", f"{score_name} outside [0, 1]")
+            if segment_obj.tonic_margin is not None:
+                _check_number(segment_obj.tonic_margin, f"{base}.tonic_margin")
+            for flag_name, flag_value in (
+                ("tuning_offset", segment_obj.tuning_offset),
+                ("low_tempo_confidence", segment_obj.low_tempo_confidence),
+            ):
+                flag_obj: object = cast(object, flag_value)
+                if not isinstance(flag_obj, bool):
+                    raise _fail(
+                        f"{base}.{flag_name}",
+                        f"expected bool, got {type(flag_obj).__name__}",
+                    )
 
         chosen: object = cast(object, self.chosen)
         if not isinstance(chosen, dict):
@@ -799,6 +1128,116 @@ class Sidecar:
                 if checked_alt <= 0.0:
                     raise _fail(alt_path, "alternate tempo must be positive")
                 alternates_value.append(checked_alt)
+            tempo_source_raw: object = seg_map.get("tempo_source")
+            tempo_source_value: str | None = None
+            if tempo_source_raw is not None:
+                tempo_source_value = _check_str(tempo_source_raw, f"{base}.tempo_source")
+                if tempo_source_value not in _TEMPO_SOURCES:
+                    raise _fail(
+                        f"{base}.tempo_source",
+                        f"tempo_source must be 'flux' or 'notes', got {tempo_source_value!r}",
+                    )
+            candidate_tempos: dict[str, float | None] = {}
+            for tempo_name in ("flux_tempo_bpm", "notes_tempo_bpm"):
+                tempo_raw: object = seg_map.get(tempo_name)
+                tempo_candidate: float | None = None
+                if tempo_raw is not None:
+                    tempo_candidate = _check_number(tempo_raw, f"{base}.{tempo_name}")
+                    if tempo_candidate <= 0.0:
+                        raise _fail(f"{base}.{tempo_name}", f"{tempo_name} must be positive")
+                candidate_tempos[tempo_name] = tempo_candidate
+            pc_hist_raw: object = seg_map.get("pc_hist")
+            pc_hist_value: list[float] | None = (
+                _check_pc_hist(pc_hist_raw, f"{base}.pc_hist") if pc_hist_raw is not None else None
+            )
+            hints_raw: object = seg_map.get("bass_root_hints")
+            hints_value: list[int | None] | None = (
+                _check_bass_hints(hints_raw, f"{base}.bass_root_hints")
+                if hints_raw is not None
+                else None
+            )
+            bassline_raw: object = seg_map.get("bassline")
+            bassline_value: list[list[float | int]] | None = (
+                _check_bassline(bassline_raw, f"{base}.bassline")
+                if bassline_raw is not None
+                else None
+            )
+            weights_raw: object = seg_map.get("slot_weights")
+            weights_value: list[float] | None = (
+                _check_nonneg_float_list(weights_raw, f"{base}.slot_weights")
+                if weights_raw is not None
+                else None
+            )
+            energy_raw: object = seg_map.get("slot_energy")
+            energy_value: list[float] | None = (
+                _check_nonneg_float_list(energy_raw, f"{base}.slot_energy")
+                if energy_raw is not None
+                else None
+            )
+            melody_confidence_raw: object = seg_map.get("melody_confidence")
+            melody_confidence_value: float | None = None
+            if melody_confidence_raw is not None:
+                melody_confidence_value = _check_number(
+                    melody_confidence_raw, f"{base}.melody_confidence"
+                )
+                if not 0.0 <= melody_confidence_value <= 1.0:
+                    raise _fail(
+                        f"{base}.melody_confidence",
+                        "melody_confidence outside [0, 1]",
+                    )
+            contour_f0_raw: object = seg_map.get("contour_f0_hz")
+            contour_voiced_raw: object = seg_map.get("contour_voiced")
+            contour_f0_value: list[float] | None = None
+            contour_voiced_value: list[bool] | None = None
+            if (contour_f0_raw is None) != (contour_voiced_raw is None):
+                raise _fail(
+                    base,
+                    "contour_f0_hz and contour_voiced must be both present/null or both present",
+                )
+            if contour_f0_raw is not None and contour_voiced_raw is not None:
+                contour_f0_value, contour_voiced_value = _validate_segment_contour(
+                    contour_f0_raw, contour_voiced_raw, base
+                )
+            grid_vocab: dict[str, str | None] = {}
+            for vocab_name, vocab in (
+                ("melody_source", _MELODY_SOURCES),
+                ("harmony_source", _HARMONY_SOURCES),
+                ("rung", _RUNGS),
+            ):
+                vocab_raw: object = seg_map.get(vocab_name)
+                vocab_text: str | None = None
+                if vocab_raw is not None:
+                    vocab_text = _check_str(vocab_raw, f"{base}.{vocab_name}")
+                    if vocab_text not in vocab:
+                        raise _fail(
+                            f"{base}.{vocab_name}",
+                            f"{vocab_name} must be one of {sorted(vocab)}, got {vocab_text!r}",
+                        )
+                grid_vocab[vocab_name] = vocab_text
+            grid_scores: dict[str, float | None] = {}
+            for score_name in ("contour_voiced_fraction", "bass_hint_agreement"):
+                grid_score_raw: object = seg_map.get(score_name)
+                grid_score: float | None = None
+                if grid_score_raw is not None:
+                    grid_score = _check_number(grid_score_raw, f"{base}.{score_name}")
+                    if not 0.0 <= grid_score <= 1.0:
+                        raise _fail(f"{base}.{score_name}", f"{score_name} outside [0, 1]")
+                grid_scores[score_name] = grid_score
+            margin_raw: object = seg_map.get("tonic_margin")
+            margin_value: float | None = (
+                _check_number(margin_raw, f"{base}.tonic_margin")
+                if margin_raw is not None
+                else None
+            )
+            grid_flags: dict[str, bool] = {}
+            for flag_name in ("tuning_offset", "low_tempo_confidence"):
+                flag_raw: object = seg_map.get(flag_name, False)
+                if not isinstance(flag_raw, bool):
+                    raise _fail(
+                        f"{base}.{flag_name}",
+                        f"expected bool, got {type(flag_raw).__name__}",
+                    )
+                grid_flags[flag_name] = flag_raw
             segments.append(
                 Segment(
                     start_s=_check_number(seg_map["start_s"], f"{base}.start_s"),
@@ -812,6 +1251,25 @@ class Sidecar:
                     unit_bars=unit_value,
                     tempo_confidence=confidence_value,
                     tempo_alternates_bpm=alternates_value,
+                    tempo_source=tempo_source_value,
+                    flux_tempo_bpm=candidate_tempos["flux_tempo_bpm"],
+                    notes_tempo_bpm=candidate_tempos["notes_tempo_bpm"],
+                    pc_hist=pc_hist_value,
+                    bass_root_hints=hints_value,
+                    bassline=bassline_value,
+                    slot_weights=weights_value,
+                    slot_energy=energy_value,
+                    melody_confidence=melody_confidence_value,
+                    contour_f0_hz=contour_f0_value,
+                    contour_voiced=contour_voiced_value,
+                    melody_source=grid_vocab["melody_source"],
+                    harmony_source=grid_vocab["harmony_source"],
+                    rung=grid_vocab["rung"],
+                    contour_voiced_fraction=grid_scores["contour_voiced_fraction"],
+                    tonic_margin=margin_value,
+                    bass_hint_agreement=grid_scores["bass_hint_agreement"],
+                    tuning_offset=grid_flags["tuning_offset"],
+                    low_tempo_confidence=grid_flags["low_tempo_confidence"],
                 )
             )
 

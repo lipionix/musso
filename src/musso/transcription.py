@@ -754,3 +754,861 @@ def postprocess(
         transpose_st=transpose_st,
         min_gap_s=min_gap_s,
     )
+
+
+# ==============================================================
+# RMVPE dual-source promotion (T2.5, issue #27) — appended section.
+#
+# Own production rewrite of the P0.5 spike glue
+# (``tools/spikes/p05_rmvpe_spike.py``, #6, kept as spike history); no
+# spike code was copied. The recipe parameters replicate the RVC
+# reference RMVPE implementation (``infer/lib/rmvpe.py``:
+# MelSpectrogram + decode) as recorded in the spike header, rebuilt
+# here with numpy/scipy only. #24 Basic Pitch glue above is untouched.
+#
+# Pipeline: 22050 Hz input -> resample to 16000 Hz with
+# ``scipy.signal.resample_poly(pcm, 320, 441)`` (320/441 = 16000/22050
+# in lowest terms; the spike's resampling method, retained) -> centred
+# STFT magnitude (periodic Hann, win 1024, hop 160, reflect pad 512)
+# -> HTK mel filterbank (128 bins, 30-8000 Hz, Slaney norm) ->
+# ``log(max(mel, 1e-5))``, time padded to a multiple of 32 frames ->
+# ONNX session (input ``[1, 128, time]`` float, output
+# ``[_, _, 360]`` float salience, dumped from the real session) ->
+# local-average cents decode (see ``_rmvpe_decode_f0``) at 100 fps
+# (frame dt 160/16000 = 10 ms), 0 Hz = unvoiced.
+#
+# Median filter: the width was unpinned in the spike (DESIGN T2.x
+# row); the spike's recorded choice is pinned here as the starter —
+# per voiced frame, the median of voiced F0 within +-2 frames
+# (``RMVPE_MEDIAN_HALF_WIDTH``; calibration owner V2/V6).
+#
+# Note segmentation: contiguous voiced runs of the median-filtered
+# track, split where consecutive frames jump >= 0.7 st, runs shorter
+# than 80 ms dropped (DESIGN starter, #6); note pitch = median frame
+# pitch of the run, rounded.
+#
+# Dual-source selection (P0.5 Decision, PR #72): vocal-led segments
+# take the RMVPE line, instrumental segments take the Basic Pitch
+# line; if the preferred line is empty the other line is used (its
+# source tag is reported). Agreement between the two lines boosts the
+# reported confidence (see ``select_dual_source`` for the exact
+# metric and boost formula). ``vocal_led`` is a caller input — no
+# vocal/instrumental classifier exists in this issue's scope.
+#
+# Cache key: results persisted by future callers MUST be keyed by
+# ``transcription_cache_key(pcm_hash, source_type, stage_version)``
+# so the same PCM hash under different source types or transcription
+# stage versions never collides. No new sidecar field is registered
+# by #27: nothing persists RMVPE/dual-source results yet, and the
+# minimal-schema rule (DESIGN C-29) forbids speculative fields; the
+# owning writer task registers a field when it first persists one.
+#
+# Failure policy mirrors ``transcribe``: model load/inference errors
+# -> ``None`` plus one stderr line; programming errors raise.
+# ==============================================================
+# Weights provenance (verified at fetch time by P0.5/#6 and re-verified
+# for #27; full record in THIRD_PARTY.md). Never vendored into the repo.
+RMVPE_MODEL_URL = "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/rmvpe.onnx"
+RMVPE_MODEL_SHA256 = "5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd"
+RMVPE_MODEL_SIZE_BYTES = 361688443
+RMVPE_MODEL_FILENAME = "rmvpe.onnx"
+
+RMVPE_SOURCE_TYPE = "rmvpe"
+BASIC_PITCH_SOURCE_TYPE = "basic-pitch"
+
+# Reference-recipe constants (RVC ``infer/lib/rmvpe.py`` via the P0.5
+# spike header). Calibration owner: V2/V6.
+RMVPE_SAMPLE_RATE = 16000
+RMVPE_HOP = 160
+RMVPE_WIN = 1024
+RMVPE_N_MELS = 128
+RMVPE_FMIN_HZ = 30.0
+RMVPE_FMAX_HZ = 8000.0
+RMVPE_LOG_CLAMP = 1e-5
+RMVPE_N_PITCH_BINS = 360
+RMVPE_CENTS_OFFSET = 1997.3794084376191
+RMVPE_CENTS_STEP = 20.0
+RMVPE_CENTS_HALF_WIDTH = 4
+RMVPE_VOICING_THRESHOLD = 0.03
+RMVPE_FRAME_DT_S = RMVPE_HOP / RMVPE_SAMPLE_RATE  # 0.01 s (100 fps)
+
+# Production-pinned starter (was unpinned in the spike; see section
+# header). Owner: V2/V6.
+RMVPE_MEDIAN_HALF_WIDTH = 2
+RMVPE_SPLIT_ST = 0.7
+RMVPE_MIN_NOTE_S = 0.08
+RMVPE_MIN_NOTE_FRAMES = int(round(RMVPE_MIN_NOTE_S / RMVPE_FRAME_DT_S))  # 8
+
+DUAL_SOURCE_AGREEMENT_TOLERANCE_S = 0.05
+
+_RMVPE_SESSION_CACHE: dict[str, Any] = {}
+_rmvpe_mel_filterbank_cache: np.ndarray | None = None
+# str(path) -> (size, mtime_ns) already sha256-verified this process,
+# so repeated calls do not re-hash 361 MB; a replaced file changes
+# size/mtime and is re-verified.
+_RMVPE_VERIFIED_CACHE: dict[str, tuple[int, int]] = {}
+
+
+def rmvpe_model_path() -> Path:
+    """Resolve the cached RMVPE weights path (never inside the repo).
+
+    ``$RMVPE_MODEL_PATH`` wins; otherwise
+    ``<musso cache dir>/models/rmvpe.onnx`` via
+    :func:`musso.cache.cache_dir` (``$MUSSO_CACHE_DIR``, else
+    ``$XDG_CACHE_HOME/musso``, else ``~/.cache/musso``).
+    """
+    import os
+
+    override = os.environ.get("RMVPE_MODEL_PATH", "")
+    if override:
+        return Path(override).expanduser()
+    from musso.cache import cache_dir
+
+    return cache_dir() / "models" / RMVPE_MODEL_FILENAME
+
+
+def verify_rmvpe_model(path: Path | None = None) -> Path:
+    """Verify RMVPE weights at ``path`` against the pinned sha256.
+
+    Raises :class:`musso.model.ModelError` when the file is missing,
+    empty, or fails the pinned hash; returns the verified path.
+    """
+    from musso.model import ModelError, sha256_file
+
+    target = rmvpe_model_path() if path is None else path
+    if not target.is_file():
+        raise ModelError(
+            f"RMVPE model not found: {target} (fetch {RMVPE_MODEL_URL} "
+            f"to that path; see THIRD_PARTY.md)"
+        )
+    if target.stat().st_size == 0:
+        raise ModelError(f"RMVPE model is empty: {target}")
+    stamp = (target.stat().st_size, target.stat().st_mtime_ns)
+    if _RMVPE_VERIFIED_CACHE.get(str(target)) == stamp:
+        return target
+    actual = sha256_file(target)
+    if actual != RMVPE_MODEL_SHA256:
+        raise ModelError(
+            f"RMVPE model sha256 mismatch: {target} "
+            f"expected {RMVPE_MODEL_SHA256}, got {actual} "
+            "(file is corrupt or was replaced)"
+        )
+    _RMVPE_VERIFIED_CACHE[str(target)] = stamp
+    return target
+
+
+@dataclass(frozen=True)
+class RmvpeContour:
+    """RMVPE F0 track at 100 fps for one 22050 Hz chunk.
+
+    - ``f0_hz``: ``(frames,)`` float64 Hz, median-filtered; 0 = unvoiced.
+    - ``voicing``: ``(frames,)`` float64 max salience per frame.
+    """
+
+    f0_hz: np.ndarray
+    voicing: np.ndarray
+    frame_dt_s: float = RMVPE_FRAME_DT_S
+    analysis_sample_rate: int = RMVPE_SAMPLE_RATE
+
+    @property
+    def n_frames(self) -> int:
+        return int(self.f0_hz.shape[0])
+
+
+@dataclass(frozen=True)
+class RmvpeTranscription:
+    """RMVPE result: monophonic notes plus the F0 contour they came from."""
+
+    notes: tuple[NoteEvent, ...]
+    contour: RmvpeContour
+
+    @property
+    def f0_hz(self) -> np.ndarray:
+        return self.contour.f0_hz
+
+    @property
+    def voicing(self) -> np.ndarray:
+        return self.contour.voicing
+
+
+def _validate_rmvpe_pcm(pcm_chunk22050: np.ndarray, sr: int) -> np.ndarray:
+    """Shared caller-input validation for the RMVPE entry points."""
+    if sr != AUDIO_SAMPLE_RATE:
+        raise ValueError(f"RMVPE expects sr={AUDIO_SAMPLE_RATE}, got sr={sr!r}")
+    if not isinstance(pcm_chunk22050, np.ndarray):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise TypeError(f"RMVPE expects a numpy array, got {type(pcm_chunk22050).__name__}")
+    if pcm_chunk22050.ndim != 1:
+        raise ValueError(f"RMVPE expects a 1-D mono chunk, got shape {pcm_chunk22050.shape}")
+    if pcm_chunk22050.size == 0:
+        raise ValueError("RMVPE expects a non-empty chunk")
+    if np.iscomplexobj(pcm_chunk22050) or pcm_chunk22050.dtype == object:
+        raise TypeError(f"RMVPE expects real numeric samples, got dtype {pcm_chunk22050.dtype}")
+    pcm = pcm_chunk22050.astype(np.float32, copy=False)
+    if not np.isfinite(pcm).all():
+        raise ValueError("RMVPE expects finite samples")
+    return pcm
+
+
+def _rmvpe_mel_filterbank() -> np.ndarray:
+    """HTK mel filterbank (128 x 513), Slaney-normed, own implementation."""
+    global _rmvpe_mel_filterbank_cache
+    if _rmvpe_mel_filterbank_cache is not None:
+        return _rmvpe_mel_filterbank_cache
+
+    def hz_to_mel(freq: float) -> float:
+        return 2595.0 * float(np.log10(1.0 + freq / 700.0))
+
+    def mel_to_hz(mel: float) -> float:
+        return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+    mel_points = np.linspace(hz_to_mel(RMVPE_FMIN_HZ), hz_to_mel(RMVPE_FMAX_HZ), RMVPE_N_MELS + 2)
+    hz_points = np.array([mel_to_hz(float(m)) for m in mel_points])
+    bin_freqs = np.fft.rfftfreq(RMVPE_WIN, d=1.0 / RMVPE_SAMPLE_RATE)
+    left = hz_points[:-2, None]
+    centre = hz_points[1:-1, None]
+    right = hz_points[2:, None]
+    up = (bin_freqs - left) / (centre - left)
+    down = (right - bin_freqs) / (right - centre)
+    weights = np.maximum(0.0, np.minimum(up, down))
+    enorm = 2.0 / (hz_points[2:] - hz_points[:-2])
+    _rmvpe_mel_filterbank_cache = (weights * enorm[:, None]).astype(np.float32)
+    return _rmvpe_mel_filterbank_cache
+
+
+def _rmvpe_stft_magnitude(audio16k: np.ndarray) -> np.ndarray:
+    """Centred STFT magnitude (513 x T): reflect pad WIN/2, periodic Hann."""
+    if audio16k.size < RMVPE_WIN:
+        audio16k = np.pad(audio16k, (0, RMVPE_WIN - audio16k.size))
+    padded = np.pad(audio16k, RMVPE_WIN // 2, mode="reflect")
+    window = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(RMVPE_WIN, dtype=np.float64) / RMVPE_WIN)
+    frames = np.lib.stride_tricks.sliding_window_view(padded, RMVPE_WIN)[::RMVPE_HOP]
+    spec = np.fft.rfft(frames * window, axis=1)
+    return np.abs(spec).T.astype(np.float32)
+
+
+def _rmvpe_decode_f0(salience: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Local-average cents decode. ``salience``: (T, 360).
+
+    Per frame: argmax pitch bin, weighted-average the cents grid over
+    the +-4 bins around it (salience-weighted); frame is unvoiced when
+    max salience <= 0.03. ``f0 = 10 * 2**(cents/1200)`` Hz, 0 when
+    unvoiced. Returns ``(f0_hz, voicing)`` float64 arrays.
+    """
+    n_frames = int(salience.shape[0])
+    if n_frames == 0:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+    voicing = salience.max(axis=1)
+    best = np.argmax(salience, axis=1)
+    half = RMVPE_CENTS_HALF_WIDTH
+    width = 2 * half + 1
+    # Padded salience edge bins are zero-weight; the cents grid is
+    # extrapolated linearly so padded-bin indices map consistently.
+    padded = np.pad(salience, ((0, 0), (half, half)))
+    cents_grid = RMVPE_CENTS_OFFSET + RMVPE_CENTS_STEP * (
+        np.arange(RMVPE_N_PITCH_BINS + 2 * half, dtype=np.float64) - half
+    )
+    starts = best  # padded coords: window is [best, best + width)
+    frame_idx = np.arange(n_frames)
+    gathered = np.stack([padded[frame_idx, starts + k] for k in range(width)], axis=1)  # (T, width)
+    weights = gathered.sum(axis=1)
+    weighted = (gathered * cents_grid[starts[:, None] + np.arange(width)]).sum(axis=1)
+    cents = np.where(weights > 0, weighted / np.maximum(weights, 1e-12), 0.0)
+    voiced = (voicing > RMVPE_VOICING_THRESHOLD) & (weights > 0)
+    f0 = np.where(voiced, 10.0 * (2.0 ** (cents / 1200.0)), 0.0)
+    return f0.astype(np.float64), voicing.astype(np.float64)
+
+
+def _load_rmvpe_session(path: Path) -> Any:
+    import onnxruntime as ort  # pyright: ignore[reportMissingTypeStubs]  # lazy import
+
+    key = str(path)
+    cached = _RMVPE_SESSION_CACHE.get(key)
+    if cached is not None:
+        return cached
+    options = ort.SessionOptions()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    options.intra_op_num_threads = 1
+    session = ort.InferenceSession(  # pyright: ignore[reportUnknownMemberType]
+        str(path),
+        sess_options=options,  # pyright: ignore[reportUnknownArgumentType]
+        providers=["CPUExecutionProvider"],
+    )
+    _RMVPE_SESSION_CACHE[key] = session
+    return session
+
+
+def rmvpe_contour(
+    pcm_chunk22050: np.ndarray,
+    sr: int,
+    *,
+    model_path: Path | None = None,
+) -> RmvpeContour | None:
+    """RMVPE F0 contour for one mono chunk at 22050 Hz; ``None`` on failure.
+
+    Median-filtered F0 at 100 fps (0 = unvoiced) plus per-frame voicing
+    (max salience). Model load/inference errors print one stderr line
+    and return ``None``; bad caller input raises, as in ``transcribe``.
+    """
+    from scipy.signal import resample_poly  # pyright: ignore[reportMissingTypeStubs, reportUnknownVariableType]  # lazy
+
+    pcm = _validate_rmvpe_pcm(pcm_chunk22050, sr)
+    audio16k = resample_poly(pcm, 320, 441).astype(np.float32)
+    mel = _rmvpe_mel_filterbank() @ _rmvpe_stft_magnitude(audio16k)
+    log_mel = np.log(np.maximum(mel, RMVPE_LOG_CLAMP))
+    n_frames = int(log_mel.shape[1])
+    n_pad = 32 * ((n_frames - 1) // 32 + 1) - n_frames
+    if n_pad > 0:
+        log_mel = np.pad(log_mel, ((0, 0), (0, n_pad)))
+
+    try:
+        path = verify_rmvpe_model(model_path)
+        session = _load_rmvpe_session(path)
+        input_name = str(session.get_inputs()[0].name)
+        hidden = np.asarray(session.run(None, {input_name: log_mel[None, :, :]})[0])
+        if hidden.ndim != 3 or hidden.shape[0] != 1 or hidden.shape[2] != RMVPE_N_PITCH_BINS:
+            raise _UnexpectedModelShapeError(
+                f"unexpected RMVPE model output shape: {hidden.shape} "
+                f"(expected (1, time, {RMVPE_N_PITCH_BINS}))"
+            )
+        salience = hidden[0][:n_frames].astype(np.float64)
+    except _UnexpectedModelShapeError:
+        raise
+    except Exception as exc:  # load/inference failure: never kill the CLI here
+        print(f"rmvpe transcription failed: {exc}", file=sys.stderr)
+        return None
+
+    f0_raw, voicing = _rmvpe_decode_f0(salience)
+    return RmvpeContour(
+        f0_hz=median_filter_rmvpe_f0(f0_raw),
+        voicing=voicing,
+    )
+
+
+def rmvpe_f0_track(
+    pcm_chunk22050: np.ndarray,
+    sr: int,
+    *,
+    model_path: Path | None = None,
+) -> np.ndarray | None:
+    """Median-filtered RMVPE F0 track (100 fps, 0 = unvoiced), or ``None``."""
+    contour = rmvpe_contour(pcm_chunk22050, sr, model_path=model_path)
+    return None if contour is None else contour.f0_hz
+
+
+def median_filter_rmvpe_f0(
+    f0_hz: np.ndarray,
+    *,
+    half_width: int = RMVPE_MEDIAN_HALF_WIDTH,
+) -> np.ndarray:
+    """Median of voiced F0 within +-``half_width`` frames, per voiced frame.
+
+    Unvoiced frames (0 Hz) stay 0 and never enter a window's median.
+    """
+    if half_width < 0:
+        raise ValueError(f"half_width must be a non-negative int, got {half_width!r}")
+    track = np.asarray(f0_hz, dtype=np.float64)
+    if track.ndim != 1:
+        raise ValueError(f"median_filter_rmvpe_f0 expects a 1-D track, got {track.shape}")
+    if not np.isfinite(track).all():
+        raise ValueError("median_filter_rmvpe_f0 expects finite samples")
+    if (track < 0).any():
+        raise ValueError("median_filter_rmvpe_f0 expects F0 >= 0 (0 = unvoiced)")
+    out = np.zeros_like(track)
+    for i, value in enumerate(track):
+        if value <= 0:
+            continue
+        window = track[max(0, i - half_width) : i + half_width + 1]
+        out[i] = float(np.median(window[window > 0]))
+    return out
+
+
+def notes_from_rmvpe_f0(
+    f0_hz: np.ndarray,
+    voicing: np.ndarray | None = None,
+    *,
+    offset_s: float = 0.0,
+) -> tuple[NoteEvent, ...]:
+    """Segment a median-filtered RMVPE F0 track into monophonic notes.
+
+    Contiguous voiced runs split where consecutive frames jump
+    >= ``RMVPE_SPLIT_ST`` semitones; runs shorter than
+    ``RMVPE_MIN_NOTE_FRAMES`` frames (80 ms) are dropped. Note pitch
+    is the run's median MIDI, rounded. Confidence is the run's mean
+    voicing clipped to [0, 1] when ``voicing`` is given, else 1.0.
+    ``offset_s`` shifts all note times (e.g. a segment's start).
+    """
+    track = np.asarray(f0_hz, dtype=np.float64)
+    if track.ndim != 1:
+        raise ValueError(f"notes_from_rmvpe_f0 expects a 1-D track, got {track.shape}")
+    if not np.isfinite(track).all():
+        raise ValueError("notes_from_rmvpe_f0 expects finite samples")
+    if (track < 0).any():
+        raise ValueError("notes_from_rmvpe_f0 expects F0 >= 0 (0 = unvoiced)")
+    voice: np.ndarray | None = None
+    if voicing is not None:
+        voice = np.asarray(voicing, dtype=np.float64)
+        if voice.shape != track.shape:
+            raise ValueError(f"voicing shape {voice.shape} != f0 shape {track.shape}")
+        if not np.isfinite(voice).all():
+            raise ValueError("notes_from_rmvpe_f0 expects finite voicing")
+    offset = float(offset_s)
+    if not np.isfinite(offset):
+        raise ValueError("notes_from_rmvpe_f0 expects a finite offset_s")
+
+    notes: list[NoteEvent] = []
+    run_start: int | None = None
+
+    def flush(run_end: int) -> None:
+        if run_start is None or run_end - run_start < RMVPE_MIN_NOTE_FRAMES:
+            return
+        run_f0 = track[run_start:run_end]
+        midis = 69.0 + 12.0 * np.log2(run_f0 / 440.0)
+        confidence = 1.0
+        if voice is not None:
+            confidence = float(np.clip(np.mean(voice[run_start:run_end]), 0.0, 1.0))
+        notes.append(
+            NoteEvent(
+                start=offset + run_start * RMVPE_FRAME_DT_S,
+                duration=(run_end - run_start) * RMVPE_FRAME_DT_S,
+                midi=int(round(float(np.median(midis)))),
+                confidence=confidence,
+            )
+        )
+
+    prev_cents: float | None = None
+    for i, value in enumerate(track):
+        if value <= 0:
+            flush(i)
+            run_start, prev_cents = None, None
+            continue
+        cents = 1200.0 * float(np.log2(value / 440.0))
+        if (
+            run_start is not None
+            and prev_cents is not None
+            and abs(cents - prev_cents) >= RMVPE_SPLIT_ST * 100.0
+        ):
+            flush(i)
+            run_start = i
+        if run_start is None:
+            run_start = i
+        prev_cents = cents
+    flush(int(track.shape[0]))
+    return tuple(notes)
+
+
+def transcribe_rmvpe(
+    pcm_chunk22050: np.ndarray,
+    sr: int,
+    *,
+    model_path: Path | None = None,
+) -> RmvpeTranscription | None:
+    """RMVPE notes + contour for one mono chunk at 22050 Hz; ``None`` on failure."""
+    contour = rmvpe_contour(pcm_chunk22050, sr, model_path=model_path)
+    if contour is None:
+        return None
+    return RmvpeTranscription(
+        notes=notes_from_rmvpe_f0(contour.f0_hz, contour.voicing),
+        contour=contour,
+    )
+
+
+def dual_source_agreement(
+    bp_notes: tuple[NoteEvent, ...] | list[NoteEvent],
+    rmvpe_notes: tuple[NoteEvent, ...] | list[NoteEvent],
+    *,
+    tolerance_s: float = DUAL_SOURCE_AGREEMENT_TOLERANCE_S,
+) -> float:
+    """Pitch-class onset agreement between the BP and RMVPE note lines.
+
+    Greedy match in Basic Pitch onset order: a BP note matches the
+    closest still-unused RMVPE note with the same pitch class and
+    onset within +-``tolerance_s`` (50 ms). Agreement is
+    ``matched / max(len(bp_notes), len(rmvpe_notes))`` — 1.0 when both
+    lines are empty (vacuous), 0.0 when exactly one is empty.
+    """
+    tolerance = float(tolerance_s)
+    if not np.isfinite(tolerance) or tolerance < 0:
+        raise ValueError(f"tolerance_s must be finite and >= 0, got {tolerance_s!r}")
+    bp = tuple(bp_notes)
+    rm = tuple(rmvpe_notes)
+    if not bp and not rm:
+        return 1.0
+    if not bp or not rm:
+        return 0.0
+    used: set[int] = set()
+    matched = 0
+    for note in sorted(bp, key=lambda n: (n.start, n.midi)):
+        best_index: int | None = None
+        best_dt = tolerance + 1e-9
+        for index, candidate in enumerate(rm):
+            if index in used or candidate.midi % 12 != note.midi % 12:
+                continue
+            dt = abs(candidate.start - note.start)
+            if dt <= tolerance + 1e-9 and (best_index is None or dt < best_dt):
+                best_index = index
+                best_dt = dt
+        if best_index is not None:
+            used.add(best_index)
+            matched += 1
+    return matched / max(len(bp), len(rm))
+
+
+@dataclass(frozen=True)
+class DualSourceSelection:
+    """Chosen note line for one segment under the dual-source rule."""
+
+    notes: tuple[NoteEvent, ...]
+    source: str
+    agreement: float
+    confidence: float
+    vocal_led: bool
+
+    @property
+    def source_type(self) -> str:
+        """Alias for :attr:`source` (``"rmvpe"`` or ``"basic-pitch"``)."""
+        return self.source
+
+
+def select_dual_source(
+    bp_notes: tuple[NoteEvent, ...] | list[NoteEvent],
+    rmvpe_notes: tuple[NoteEvent, ...] | list[NoteEvent],
+    agreement: float | None = None,
+    *,
+    vocal_led: bool,
+) -> DualSourceSelection:
+    """Pure dual-source selection (P0.5 rule): vocal-led -> RMVPE line,
+    instrumental -> Basic Pitch line; empty preferred line falls back
+    to the other line (reported via ``source``).
+
+    ``agreement`` is the metric defined by :func:`dual_source_agreement`
+    (computed internally when ``None``). Confidence: the chosen line's
+    duration-weighted mean note confidence ``base``, boosted toward 1
+    by agreement — ``confidence = base + 0.5 * agreement * (1 - base)``
+    (starter formula, calibration owner V2/V6); 0.0 when no notes.
+    """
+    bp = tuple(bp_notes)
+    rm = tuple(rmvpe_notes)
+    if agreement is None:
+        score = dual_source_agreement(bp, rm)
+    else:
+        score = float(agreement)
+        if not np.isfinite(score) or not 0.0 <= score <= 1.0:
+            raise ValueError(f"agreement must be finite and in [0, 1], got {agreement!r}")
+    preferred_source = RMVPE_SOURCE_TYPE if vocal_led else BASIC_PITCH_SOURCE_TYPE
+    fallback_source = BASIC_PITCH_SOURCE_TYPE if vocal_led else RMVPE_SOURCE_TYPE
+    preferred = rm if vocal_led else bp
+    fallback = bp if vocal_led else rm
+    if preferred:
+        chosen, source = preferred, preferred_source
+    elif fallback:
+        chosen, source = fallback, fallback_source
+    else:
+        chosen, source = (), preferred_source
+    total_duration = sum(note.duration for note in chosen)
+    if chosen and total_duration > 0:
+        base = (
+            sum(note.duration * float(np.clip(note.confidence, 0.0, 1.0)) for note in chosen)
+            / total_duration
+        )
+        confidence = float(base + 0.5 * score * (1.0 - base))
+    else:
+        confidence = 0.0
+    return DualSourceSelection(
+        notes=chosen,
+        source=source,
+        agreement=float(score),
+        confidence=confidence,
+        vocal_led=bool(vocal_led),
+    )
+
+
+@dataclass(frozen=True)
+class DualSourceTranscription:
+    """Both note lines for one chunk plus the dual-source selection over them."""
+
+    selection: DualSourceSelection
+    bp_notes: tuple[NoteEvent, ...]
+    rmvpe_notes: tuple[NoteEvent, ...]
+
+    @property
+    def notes(self) -> tuple[NoteEvent, ...]:
+        return self.selection.notes
+
+    @property
+    def source(self) -> str:
+        return self.selection.source
+
+    @property
+    def agreement(self) -> float:
+        return self.selection.agreement
+
+    @property
+    def confidence(self) -> float:
+        return self.selection.confidence
+
+
+def transcribe_dual_source(
+    pcm_chunk22050: np.ndarray,
+    sr: int,
+    *,
+    vocal_led: bool,
+    bp_model_path: Path | None = None,
+    rmvpe_model_path: Path | None = None,
+) -> DualSourceTranscription | None:
+    """Run Basic Pitch and RMVPE on one chunk and select per the P0.5 rule.
+
+    Returns ``None`` only when both models fail; a single failure
+    leaves that line empty and selection falls back to the other.
+    Bad caller input raises via the underlying entry points.
+    """
+    bp_result = transcribe(pcm_chunk22050, sr, model_path=bp_model_path)
+    rm_result = transcribe_rmvpe(pcm_chunk22050, sr, model_path=rmvpe_model_path)
+    if bp_result is None and rm_result is None:
+        return None
+    bp_notes = () if bp_result is None else bp_result.notes
+    rm_notes = () if rm_result is None else rm_result.notes
+    agreement = dual_source_agreement(bp_notes, rm_notes)
+    selection = select_dual_source(bp_notes, rm_notes, agreement, vocal_led=vocal_led)
+    return DualSourceTranscription(
+        selection=selection,
+        bp_notes=bp_notes,
+        rmvpe_notes=rm_notes,
+    )
+
+
+def transcription_cache_key(pcm_hash: str, source_type: str, stage_version: str) -> str:
+    """Cache key for a persisted transcription result.
+
+    Format: ``transcription:<source_type>:v<stage_version>:<pcm_hash>``
+    (pass ``stage_version`` bare, e.g. ``"1"``). Including the source
+    type (``"rmvpe"`` / ``"basic-pitch"``) and the transcription stage
+    version keeps dual-source results from colliding across sources
+    or glue/threshold changes; bump ``stage_version`` whenever the
+    producing glue changes (see the section header above).
+    """
+    for name, value in (
+        ("pcm_hash", pcm_hash),
+        ("source_type", source_type),
+        ("stage_version", stage_version),
+    ):
+        if not value.strip():
+            raise ValueError(f"transcription_cache_key expects non-empty {name}, got {value!r}")
+    return f"transcription:{source_type}:v{stage_version}:{pcm_hash}"
+
+
+# --- T2.6 (issue #28): melody confidence + contour persistence -----------
+# Everything below is appended by #28; the #24 glue and #25 post-processing
+# above are untouched. Starter values are calibrated by V2/V6 (DESIGN T2.x).
+
+CONTOUR_VOICED_THRESHOLD = FRAME_THRESHOLD  # 0.3; rationale in contour_to_sidecar
+
+
+def _check_notes_for_confidence(notes: tuple[NoteEvent, ...]) -> None:
+    import math
+
+    for note in notes:
+        if (
+            not math.isfinite(note.start)
+            or not math.isfinite(note.duration)
+            or not math.isfinite(note.confidence)
+            or note.duration < 0.0
+            or note.confidence < 0.0
+        ):
+            raise ValueError(
+                f"melody_confidence expects finite start/duration/confidence "
+                f"with duration/confidence >= 0: {note!r}"
+            )
+
+
+def _union_clipped_duration(notes: tuple[NoteEvent, ...], segment_duration_s: float) -> float:
+    """Total time covered by ``notes`` (union, clipped to the segment)."""
+    intervals: list[tuple[float, float]] = []
+    for note in notes:
+        start = min(max(note.start, 0.0), segment_duration_s)
+        end = min(max(note.end, 0.0), segment_duration_s)
+        if end > start:
+            intervals.append((start, end))
+    intervals.sort()
+    total = 0.0
+    current_start: float | None = None
+    current_end = 0.0
+    for start, end in intervals:
+        if current_start is None:
+            current_start, current_end = start, end
+        elif start <= current_end:
+            current_end = max(current_end, end)
+        else:
+            total += current_end - current_start
+            current_start, current_end = start, end
+    if current_start is not None:
+        total += current_end - current_start
+    return total
+
+
+def melody_confidence(source: Transcription | ProcessedLine, segment_duration_s: float) -> float:
+    """Melody confidence in [0, 1] per segment (T2.6, issue #28).
+
+    Starter formula (DESIGN T2.x, melody confidence row), recorded here
+    as the owning task requires — thresholds for the A6 grid are NOT
+    pinned here (they are #22's, ``TBD:P0.8/V2``), and the formula has
+    no tunable constants beyond the definitional clamps below::
+
+        melody_confidence = duration-weighted mean note confidence
+                            x line-coverage
+                            x dominant-line share
+
+    - duration-weighted mean note confidence:
+      ``sum(conf * dur) / sum(dur)`` over the dominant-line notes.
+    - line-coverage: union time covered by the dominant-line notes
+      (intervals clipped to ``[0, segment_duration_s]``, overlaps
+      counted once) divided by ``segment_duration_s``.
+    - dominant-line share: ``sum(dur of dominant notes) /
+      sum(dur of all notes)``. For a :class:`ProcessedLine` input
+      the notes already ARE the dominant line (selected by
+      :func:`postprocess`, #25), so the share is 1.0 by
+      construction; pass a raw :class:`Transcription` to penalise
+      competing harmony/bass/noise note time. The dominant line
+      for a ``Transcription`` is the same DP :func:`postprocess`
+      uses (:func:`_dominant_line`).
+
+    Empty or zero-duration notes score 0.0. The result is clamped
+    to [0, 1] (BP confidences are frame means already in [0, 1];
+    the clamp only guards out-of-range synthetic confidences).
+
+    Raises ``TypeError`` for other input types and ``ValueError``
+    on a non-positive/non-finite ``segment_duration_s`` or on
+    non-finite/negative-duration/negative-confidence notes.
+    Calibration: starter, V2 tightens / V6 freezes.
+    """
+    import math
+    from typing import cast
+
+    if not math.isfinite(segment_duration_s) or segment_duration_s <= 0.0:
+        raise ValueError(f"segment_duration_s must be positive and finite: {segment_duration_s!r}")
+    source_obj = cast(object, source)  # object view: runtime guard for untyped callers
+    if isinstance(source_obj, Transcription):
+        all_notes = source_obj.notes
+        _check_notes_for_confidence(all_notes)
+        dominant = _dominant_line(tuple(sorted(all_notes, key=lambda n: (n.start, n.midi))))
+    elif isinstance(source_obj, ProcessedLine):
+        all_notes = source_obj.notes
+        _check_notes_for_confidence(all_notes)
+        dominant = all_notes
+    else:
+        raise TypeError(
+            f"melody_confidence expects Transcription or ProcessedLine, got {type(source).__name__}"
+        )
+    if not dominant:
+        return 0.0
+    dominant_duration = sum(note.duration for note in dominant)
+    if dominant_duration <= 0.0:
+        return 0.0
+    weighted_mean_confidence = (
+        sum(note.confidence * note.duration for note in dominant) / dominant_duration
+    )
+    coverage = _union_clipped_duration(dominant, segment_duration_s) / segment_duration_s
+    all_duration = sum(note.duration for note in all_notes)
+    dominant_share = dominant_duration / all_duration if all_duration > 0.0 else 0.0
+    result = weighted_mean_confidence * coverage * dominant_share
+    return min(1.0, max(0.0, result))
+
+
+def _round_1dp_hz(value: float) -> float:
+    """Round positive Hz to 1 decimal, JS-style half-up (DESIGN Synth)."""
+    import math
+
+    return math.floor(value * 10.0 + 0.5) / 10.0
+
+
+def contour_to_sidecar(transcription: Transcription) -> dict[str, object]:
+    """Persist a transcription's BP contour head as sidecar-ready lists.
+
+    Returns ``{"f0_hz": [...], "voiced": [...]}`` — plain JSON types
+    sized ``frames`` (~86 fps x 32 s ~ 2.8k values per segment,
+    acceptable JSON; DESIGN T2.x contour persistence row):
+
+    - ``f0_hz``: ``transcription.contour_f0`` per frame (the raw
+      argmax contour-bin frequency, unvoiced frames included),
+      rounded to 1 decimal Hz (JS-style half-up).
+    - ``voiced``: per frame, ``posteriorgram`` frame max >=
+      ``CONTOUR_VOICED_THRESHOLD``.
+
+    Voicing rationale (starter, calibration V2/V6): posteriorgram
+    bins are model probabilities in [0, 1], and ``FRAME_THRESHOLD``
+    (0.3, wheel ``inference.py:418``) is the probability the wheel
+    itself treats as "this frame carries pitch" when sustaining
+    notes. Borrowing that scale point for the contour head avoids
+    inventing a new magic number; it is a starter, not frozen,
+    because the contour head (3 bins/semitone) is not the note
+    head the wheel threshold was written for — V2 calibrates it
+    against the synthetic benchmark.
+
+    Raises ``ValueError`` on mismatched/non-finite/negative inputs.
+    """
+    posteriorgram = transcription.posteriorgram
+    contour_f0 = transcription.contour_f0
+    if posteriorgram.ndim != 2 or posteriorgram.shape[1] != N_FREQ_BINS_CONTOURS:
+        raise ValueError(
+            f"contour_to_sidecar expects posteriorgram (frames, {N_FREQ_BINS_CONTOURS}), "
+            f"got shape {posteriorgram.shape}"
+        )
+    if contour_f0.ndim != 1 or contour_f0.shape[0] != posteriorgram.shape[0]:
+        raise ValueError(
+            f"contour_to_sidecar expects contour_f0 (frames,) matching posteriorgram "
+            f"frames {posteriorgram.shape[0]}, got shape {contour_f0.shape}"
+        )
+    if posteriorgram.shape[0] == 0:
+        return {"f0_hz": [], "voiced": []}
+    if not np.isfinite(posteriorgram).all() or not np.isfinite(contour_f0).all():
+        raise ValueError("contour_to_sidecar expects finite posteriorgram/contour_f0")
+    if bool((contour_f0 < 0).any()):
+        raise ValueError("contour_to_sidecar expects contour_f0 >= 0")
+    frame_maxima = posteriorgram.max(axis=1)
+    voiced: list[bool] = [bool(value >= CONTOUR_VOICED_THRESHOLD) for value in frame_maxima]
+    f0_hz: list[float] = [_round_1dp_hz(float(value)) for value in contour_f0]
+    return {"f0_hz": f0_hz, "voiced": voiced}
+
+
+def contour_from_sidecar(
+    data: dict[str, object],
+) -> tuple[tuple[float, ...], tuple[bool, ...]]:
+    """Validate + unpack a fragment produced by :func:`contour_to_sidecar`.
+
+    Strict inverse: exactly the ``f0_hz``/``voiced`` keys, equal
+    lengths, finite non-negative f0 values (ints accepted, bools
+    rejected) and bool voiced flags. Returns immutable tuples so
+    callers cannot mutate the persisted lists by accident. This is
+    the read path R3's contour fallback (#45/A6) consumes — the
+    persisted pair alone is sufficient to derive contour notes.
+    """
+    import math
+    from typing import cast
+
+    if set(data) != {"f0_hz", "voiced"}:
+        raise ValueError(
+            f"contour sidecar fragment must have exactly 'f0_hz' and 'voiced' keys, "
+            f"got {sorted(data)!r}"
+        )
+    raw_f0 = data["f0_hz"]
+    raw_voiced = data["voiced"]
+    if not isinstance(raw_f0, (list, tuple)) or not isinstance(raw_voiced, (list, tuple)):
+        raise ValueError("contour sidecar f0_hz/voiced must be lists")
+    f0_items = cast("list[object] | tuple[object, ...]", raw_f0)
+    voiced_items = cast("list[object] | tuple[object, ...]", raw_voiced)
+    if len(f0_items) != len(voiced_items):
+        raise ValueError(
+            f"contour sidecar f0_hz/voiced length mismatch: {len(f0_items)} != {len(voiced_items)}"
+        )
+    f0_hz: list[float] = []
+    for value in f0_items:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"contour f0_hz expects numbers, got {type(value).__name__}")
+        number = float(value)
+        if not math.isfinite(number) or number < 0.0:
+            raise ValueError(f"contour f0_hz expects finite values >= 0, got {number!r}")
+        f0_hz.append(number)
+    voiced: list[bool] = []
+    for value in voiced_items:
+        if not isinstance(value, bool):
+            raise ValueError(f"contour voiced expects bools, got {type(value).__name__}")
+        voiced.append(value)
+    return (tuple(f0_hz), tuple(voiced))

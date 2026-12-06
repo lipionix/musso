@@ -31,7 +31,7 @@ Consumers: A2 works on ``aggregated.chroma`` and averages
 import logging
 import math
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import scipy.signal  # pyright: ignore[reportMissingTypeStubs]  # scipy ships no stubs
@@ -1346,3 +1346,1416 @@ def estimate_tempo_from_pcm(
     lo = int(round(start * SAMPLE_RATE))
     hi = int(round(end * SAMPLE_RATE))
     return estimate_tempo(analyze_coarse(samples[lo:hi]))
+
+
+# --- A4b: tempo refinement from note onsets (issue #20) --------------------
+# Appended after A4; A4 code above is untouched and reused as-is (fold /
+# refine / phase helpers and confidence thresholds). A4's flux estimate is
+# the pre-transcription fallback; once BP notes exist for the chosen
+# segment, their onset train is the R08-C1 tempo source. Refinement never
+# mutates the flux estimate: it returns a RefinedTempo wrapper carrying
+# both estimates and which one won.
+
+if TYPE_CHECKING:  # noqa: E402
+    from collections.abc import Iterable  # noqa: E402
+
+    from musso.sidecar import Segment  # noqa: E402
+    from musso.transcription import NoteEvent, Transcription  # noqa: E402
+
+__all__ += [
+    "RefinedTempo",
+    "refine_tempo",
+    "store_refined_tempo",
+]
+
+# Note-onset train grid: BP annotates at SAMPLE_RATE // 256 fps
+# (transcription.ANNOTATIONS_FPS), so binning finer than that only adds
+# zero bins. The A4 STFT grid (~21.5 fps) is too coarse for note-train
+# autocorr at high bpm (a 126 bpm beat is 10.25 STFT frames and smears).
+_NOTE_TRAIN_GRID_HZ = float(SAMPLE_RATE // 256)
+# Agreement window (DESIGN A4b): notes tempo within this relative distance
+# of the flux tempo keeps the flux estimate (phase included).
+_REFINE_AGREE_REL = 0.02
+
+
+@dataclass(frozen=True)
+class RefinedTempo:
+    """A4b outcome: the winning estimate plus both candidates.
+
+    ``estimate`` is the final tempo/bar grid (the flux estimate when it
+    wins, else the notes estimate built by A4b). ``source`` is ``"flux"``
+    or ``"notes"`` -- which estimate won. ``flux_estimate`` is the A4
+    estimate passed in, ``notes_estimate`` the estimate derived from
+    note onsets (``None`` when there were no usable notes / no
+    periodicity). Tempo-estimate fields delegate to ``estimate`` for
+    callers that treat the wrapper like a :class:`TempoEstimate`.
+    """
+
+    estimate: TempoEstimate
+    source: str  # "flux" | "notes"
+    flux_estimate: TempoEstimate
+    notes_estimate: TempoEstimate | None = None
+
+    @property
+    def tempo_bpm(self) -> float:
+        return self.estimate.tempo_bpm
+
+    @property
+    def bar_phase_s(self) -> float:
+        return self.estimate.bar_phase_s
+
+    @property
+    def unit_bars(self) -> int:
+        return self.estimate.unit_bars
+
+    @property
+    def tempo_confidence(self) -> float:
+        return self.estimate.tempo_confidence
+
+    @property
+    def low_confidence(self) -> bool:
+        return self.estimate.low_confidence
+
+    @property
+    def tempo_alternates_bpm(self) -> tuple[float, ...]:
+        return self.estimate.tempo_alternates_bpm
+
+
+def _note_onsets(
+    notes: "Iterable[NoteEvent] | Transcription",
+    duration_s: float | None,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Segment-local ``(onset times s, weights, duration s)`` from notes.
+
+    Weights are note confidences clipped to ``[0, 1]``. Notes at/after
+    ``duration_s`` (when given) are dropped; when ``duration_s`` is
+    omitted the span ends at the last onset.
+    """
+    seq = cast("Iterable[NoteEvent]", getattr(notes, "notes", notes))
+    starts: list[float] = []
+    weights: list[float] = []
+    for note in seq:
+        start = float(note.start)
+        confidence = float(note.confidence)
+        if not (math.isfinite(start) and math.isfinite(confidence)):
+            raise ValueError("note start/confidence must be finite")
+        if start < 0.0:
+            raise ValueError(f"note starts are segment-local (>= 0), got {start}")
+        starts.append(start)
+        weights.append(min(max(confidence, 0.0), 1.0))
+    if duration_s is None:
+        duration = max(starts) if starts else 0.0
+    else:
+        duration = float(duration_s)
+        if not math.isfinite(duration) or duration <= 0.0:
+            raise ValueError(f"duration_s must be positive and finite, got {duration_s!r}")
+    times = np.asarray(starts, dtype=np.float64)
+    env = np.asarray(weights, dtype=np.float64)
+    if duration_s is not None and times.size:
+        inside = times < duration
+        times, env = times[inside], env[inside]
+    return times, env, duration
+
+
+def _notes_tempo_estimate(
+    times: np.ndarray, env: np.ndarray, duration_s: float
+) -> TempoEstimate | None:
+    """Tempo/bar grid from a note-onset train, A4's rules on notes.
+
+    Autocorrelation (biased, zero-lag normalised, FFT) of the onset
+    train binned at the BP annotations rate seeds the tempo; the seed's
+    octave family (x/>/÷ 2, x/>/÷ 4 checked) is refined sub-frame by
+    maximising the folded beat profile (+/-4 %, via A4's
+    :func:`_refine_bpm` on the exact onset times), scored and
+    tie-broken exactly as A4 (quality = folded score x max(interpolated
+    autocorr, 0); near-ties prefer 70-180 bpm, then toward 100 bpm).
+    Confidence / low-confidence / unit follow A4's thresholds. Bar
+    phase is A4's folded-at-bar-period argmax on the note onsets
+    (confidence-weighted), segment-local. ``None`` when the train has
+    no usable periodicity (too short, silent, or seed autocorr below
+    A4's no-periodicity threshold).
+    """
+    grid_hz = _NOTE_TRAIN_GRID_HZ
+    n = int(math.ceil(duration_s * grid_hz))
+    lag_min = int(math.ceil(60.0 * grid_hz / TEMPO_SEARCH_MAX_BPM))
+    lag_max = int(math.floor(60.0 * grid_hz / TEMPO_SEARCH_MIN_BPM))
+    if n <= lag_max or env.shape[0] == 0 or float(np.sum(env)) <= 0.0:
+        return None
+    train = np.zeros(n, dtype=np.float64)
+    bins = np.round(times * grid_hz).astype(np.int64)
+    inside = (bins >= 0) & (bins < n)
+    np.add.at(train, bins[inside], env[inside])
+    centred = train - float(np.mean(train))
+    energy = float(np.dot(centred, centred))
+    if energy <= 0.0 or not math.isfinite(energy):
+        return None
+    spectrum = np.fft.rfft(centred, n=2 * n)
+    autocorr = np.fft.irfft(spectrum * np.conjugate(spectrum))[:n] / energy
+    lags = np.arange(lag_min, lag_max + 1)
+    seed_lag = int(lags[int(np.argmax(autocorr[lags]))])
+    seed_ac = float(autocorr[seed_lag])
+    if seed_ac < _NO_PERIODICITY_AUTOCORR:
+        return None
+    refined_lag = float(seed_lag)
+    if 0 < seed_lag < n - 1:
+        left, mid, right = float(autocorr[seed_lag - 1]), seed_ac, float(autocorr[seed_lag + 1])
+        denom = left - 2.0 * mid + right
+        if denom < 0.0:
+            refined_lag += float(np.clip(0.5 * (left - right) / denom, -1.0, 1.0))
+    seed_bpm = 60.0 * grid_hz / refined_lag
+
+    candidates: list[_TempoCandidate] = []
+    for factor in (0.25, 0.5, 1.0, 2.0, 4.0):
+        bpm = _refine_bpm(times, env, seed_bpm * factor)
+        if bpm is None:
+            continue
+        ac = float(np.interp(60.0 * grid_hz / bpm, np.arange(n, dtype=np.float64), autocorr))
+        quality = _fold_beat_score(times, env, bpm) * max(ac, 0.0)
+        candidates.append(_TempoCandidate(bpm=bpm, quality=quality, autocorr=ac))
+    deduped: list[_TempoCandidate] = []
+    for cand in sorted(candidates, key=lambda c: -c.quality):
+        if all(abs(cand.bpm - kept.bpm) > 0.5 for kept in deduped):
+            deduped.append(cand)
+    if not deduped:
+        return None
+    best_quality = max(c.quality for c in deduped)
+    if best_quality <= 0.0:
+        return None
+    # Same near-tie preference as A4 (see estimate_tempo).
+    ties = [c for c in deduped if c.quality >= best_quality * (1.0 - _TIE_REL_TOLERANCE)]
+    preferred = [c for c in ties if TEMPO_PREFERRED_MIN_BPM <= c.bpm <= TEMPO_PREFERRED_MAX_BPM]
+    if preferred:
+        ties = preferred
+    chosen = min(ties, key=lambda c: (abs(c.bpm - 100.0), -c.quality, c.bpm))
+    confidence = float(np.clip(chosen.autocorr, 0.0, 1.0))
+    low = confidence < _TEMPO_LOW_CONFIDENCE_THRESHOLD
+    alternates = tuple(
+        c.bpm for c in sorted(deduped, key=lambda c: (-c.quality, c.bpm)) if c is not chosen
+    )
+    return TempoEstimate(
+        tempo_bpm=float(chosen.bpm),
+        bar_phase_s=_bar_phase_s(times, env, float(chosen.bpm)),
+        unit_bars=LOW_CONFIDENCE_UNIT_BARS if low else UNIT_BARS,
+        tempo_confidence=confidence,
+        low_confidence=low,
+        tempo_alternates_bpm=alternates,
+    )
+
+
+def refine_tempo(
+    flux: TempoEstimate,
+    notes: "Iterable[NoteEvent] | Transcription",
+    *,
+    duration_s: float | None = None,
+) -> RefinedTempo:
+    """Refine an A4 flux tempo with BP note onsets (A4b, issue #20).
+
+    ``flux`` is the A4 estimate for the chosen segment; ``notes`` are
+    that segment's segment-local BP notes (a
+    :class:`~musso.transcription.Transcription` or an iterable of its
+    ``NoteEvent``s). ``duration_s`` is the segment span; it defaults to
+    the last onset.
+
+    Rule (DESIGN A4b): derive a notes tempo from the onset train
+    (autocorr + A4's octave folding). Notes within 2 % of flux agree --
+    the flux estimate (phase included) is kept. Notes that disagree
+    replace flux only with stronger periodicity (notes autocorr
+    confidence above flux's ``tempo_confidence``); the winner's phase
+    is then the note-onset folded bar phase and its unit follows A4's
+    confidence rule. No notes / no notes periodicity keeps flux. The
+    input estimate is never mutated; both estimates and the winning
+    ``source`` (``"flux"`` | ``"notes"``) are returned, and a
+    replacement is logged.
+    """
+    times, env, duration = _note_onsets(notes, duration_s)
+    notes_estimate = _notes_tempo_estimate(times, env, duration) if times.size else None
+    if notes_estimate is None:
+        return RefinedTempo(estimate=flux, source="flux", flux_estimate=flux, notes_estimate=None)
+    agree = abs(notes_estimate.tempo_bpm - flux.tempo_bpm) <= _REFINE_AGREE_REL * flux.tempo_bpm
+    if agree or notes_estimate.tempo_confidence <= flux.tempo_confidence:
+        return RefinedTempo(
+            estimate=flux, source="flux", flux_estimate=flux, notes_estimate=notes_estimate
+        )
+    logger.info(
+        "tempo refinement: note onsets %.2f bpm (confidence %.3f) disagree with "
+        "flux %.2f bpm (confidence %.3f); using notes",
+        notes_estimate.tempo_bpm,
+        notes_estimate.tempo_confidence,
+        flux.tempo_bpm,
+        flux.tempo_confidence,
+    )
+    return RefinedTempo(
+        estimate=notes_estimate,
+        source="notes",
+        flux_estimate=flux,
+        notes_estimate=notes_estimate,
+    )
+
+
+def store_refined_tempo(segment: "Segment", refined: RefinedTempo) -> "Segment":
+    """Write a refined tempo onto a sidecar segment record (in place).
+
+    Stores the winning estimate in the A4 segment fields
+    (``tempo_bpm`` ... ``tempo_alternates_bpm``) plus A4b provenance:
+    ``tempo_source`` (``"flux"`` | ``"notes"``) and both candidate
+    tempi, ``flux_tempo_bpm`` / ``notes_tempo_bpm`` (the latter
+    ``None`` when no notes estimate existed). Returns the segment.
+    """
+    estimate = refined.estimate
+    segment.tempo_bpm = estimate.tempo_bpm
+    segment.bar_phase_s = estimate.bar_phase_s
+    segment.unit_bars = estimate.unit_bars
+    segment.tempo_confidence = estimate.tempo_confidence
+    segment.tempo_alternates_bpm = list(estimate.tempo_alternates_bpm)
+    segment.tempo_source = refined.source
+    segment.flux_tempo_bpm = refined.flux_estimate.tempo_bpm
+    segment.notes_tempo_bpm = (
+        refined.notes_estimate.tempo_bpm if refined.notes_estimate is not None else None
+    )
+    return segment
+
+
+# --- A5: segment stats from BP posteriorgram (issue #19) -------------------
+# Appended after A4; A1-A4 above are unchanged. A5 consumes T2.2's
+# Transcription (contour posteriorgram, 3 bins/semitone x 88 semitones
+# from MIDI 21 / 27.5 Hz at 86 fps; note list) on ONE chosen segment
+# plus A4's bar grid (segment-local) and A3's tuning/tonic. It emits
+# half-bar bass-root hints only: R1 (#42) owns merging half-bars into
+# bar slots, so no final slots are produced here. Grid indexing: half-
+# bar (and bar) intervals are phase-aligned to ``bar_phase_s``; the
+# first interval is the one containing t=0 and may start before 0.
+# Its start is reconstructable from tempo+phase. Slot weights are the
+# PC change-strength at each bar boundary (first slot: 0.0, no prior
+# half-bar inside the segment); slot energy is the mean per-frame
+# posteriorgram maximum inside the slot. Calibrations are starters
+# (DESIGN A5 appendix; V2/V6 own tuning).
+
+if TYPE_CHECKING:  # noqa: E402
+    from musso.sidecar import Segment, Sidecar  # noqa: E402
+    from musso.transcription import NoteEvent, Transcription  # noqa: E402
+
+__all__ += [
+    "BASS_LINE_MIN_BARS",
+    "BASS_SALIENCE_REL_THRESHOLD",
+    "BASS_TRANSITION_DIATONIC",
+    "BASS_TRANSITION_OTHER",
+    "BASS_TRANSITION_SAME",
+    "CHROMATIC_OVERRIDE_MARGIN",
+    "PRESET_ANDALUSIAN_OFFSETS",
+    "PRESET_MAJOR_OFFSETS",
+    "PRESET_MINOR_OFFSETS",
+    "SEGMENT_STATS_BINS_PER_SEMITONE",
+    "SEGMENT_STATS_POSTERIORGRAM_BINS",
+    "SegmentStats",
+    "bass_transition_weight",
+    "posteriorgram_pc_histogram",
+    "segment_stats",
+    "shift_posteriorgram",
+    "smooth_bass_roots",
+    "store_segment_stats",
+]
+
+# Starter calibrations (DESIGN appendix A5/A6; P0.8 owns, V2/V6 calibrate).
+BASS_TRANSITION_SAME = 0.6
+BASS_TRANSITION_DIATONIC = 0.3
+BASS_TRANSITION_OTHER = 0.1
+CHROMATIC_OVERRIDE_MARGIN = 0.15
+BASS_SALIENCE_REL_THRESHOLD = 0.5
+BASS_LINE_MIN_BARS = 0.5
+
+# BP contour-head geometry (mirrors musso.transcription constants,
+# wheel-derived; duplicated here so analysis stays import-light).
+SEGMENT_STATS_POSTERIORGRAM_BINS = 264
+SEGMENT_STATS_BINS_PER_SEMITONE = 3
+_BP_BASE_MIDI = 21
+_BP_FPS = 86.0
+_BP_NOTE_BINS = SEGMENT_STATS_POSTERIORGRAM_BINS // SEGMENT_STATS_BINS_PER_SEMITONE
+# Interval max mean salience below this counts as silent (hint None).
+_BASS_SILENCE_SALIENCE = 0.05
+_VITERBI_EMISSION_EPS = 0.01
+
+# Preset progressions as semitone offsets from the tonic PC, cyclic
+# (DESIGN A5): minor [1,6,3,7], major [6,4,1,5], Andalusian
+# [1,b7,b6,5] in scale degrees.
+PRESET_MINOR_OFFSETS: tuple[int, ...] = (0, 8, 3, 10)
+PRESET_MAJOR_OFFSETS: tuple[int, ...] = (9, 5, 0, 7)
+PRESET_ANDALUSIAN_OFFSETS: tuple[int, ...] = (0, 10, 8, 7)
+_MAJOR_SCALE_OFFSETS: tuple[int, ...] = (0, 2, 4, 5, 7, 9, 11)
+_MINOR_SCALE_OFFSETS: tuple[int, ...] = (0, 2, 3, 5, 7, 8, 10)
+# Semitone index -> pitch class (bin 0 = MIDI 21).
+_NOTE_PC = np.asarray([(_BP_BASE_MIDI + i) % 12 for i in range(_BP_NOTE_BINS)])
+
+
+@dataclass(frozen=True)
+class SegmentStats:
+    """A5 stats for one segment (segment-local times, seconds).
+
+    ``pc_hist`` is the tuning-shifted posteriorgram PC histogram
+    (12,). ``bass_root_hints`` holds one PC (0-11) or ``None``
+    (silent) per phase-aligned half-bar interval, first interval
+    containing t=0. ``bassline`` holds ``(start_s, duration_s, midi)``
+    per selected slot, or ``None`` when no note qualifies.
+    ``slot_weights``/``slot_energy`` are per phase-aligned bar slot
+    (first slot contains t=0; boundaries reconstructable from the
+    A4 grid). ``tonic_pc``/``mode`` are the segment-local KS estimate;
+    ``key_disagreement`` flags it against the whole-track A3 tonic
+    (flag only — the A3 tonic stays the transition prior).
+    """
+
+    pc_hist: np.ndarray
+    bass_root_hints: tuple[int | None, ...]
+    bassline: tuple[tuple[float, float, int], ...] | None
+    slot_weights: tuple[float, ...]
+    slot_energy: tuple[float, ...]
+    tonic_pc: int | None
+    mode: str | None
+    key_disagreement: bool
+    tuning_cents: float
+
+
+def _check_posteriorgram(posteriorgram: object) -> np.ndarray:
+    pg = np.asarray(posteriorgram, dtype=np.float64)
+    if pg.ndim != 2 or pg.shape[1] != SEGMENT_STATS_POSTERIORGRAM_BINS:
+        raise ValueError(
+            f"posteriorgram must have shape (frames, {SEGMENT_STATS_POSTERIORGRAM_BINS}), "
+            f"got {pg.shape}"
+        )
+    if not np.all(np.isfinite(pg)):
+        raise ValueError("posteriorgram contains non-finite values")
+    if pg.size and float(np.min(pg)) < 0.0:
+        raise ValueError("posteriorgram contains negative values")
+    return pg
+
+
+def shift_posteriorgram(posteriorgram: np.ndarray, tuning_cents: float) -> np.ndarray:
+    """Shift posteriorgram bins by ``-tuning_cents`` (linear splat).
+
+    A3's ``tuning_cents`` is how sharp the audio is, so mass moves
+    down by ``3 * tuning_cents / 100`` bins (3 bins/semitone). Mass
+    splatted outside ``[0, 264)`` is dropped. Zero tuning returns a
+    float64 copy.
+    """
+    pg = _check_posteriorgram(posteriorgram)
+    tuning = float(tuning_cents)
+    if not math.isfinite(tuning):
+        raise ValueError(f"tuning_cents must be finite, got {tuning_cents!r}")
+    if tuning == 0.0 or pg.shape[0] == 0:
+        return pg.copy()
+    shift = -SEGMENT_STATS_BINS_PER_SEMITONE * tuning / 100.0
+    out = np.zeros_like(pg)
+    positions = np.arange(SEGMENT_STATS_POSTERIORGRAM_BINS, dtype=np.float64) + shift
+    lo = np.floor(positions).astype(np.int64)
+    frac = positions - lo
+    for index in range(SEGMENT_STATS_POSTERIORGRAM_BINS):
+        column = pg[:, index]
+        if 0 <= lo[index] < SEGMENT_STATS_POSTERIORGRAM_BINS:
+            out[:, lo[index]] += column * (1.0 - frac[index])
+        if 0 <= lo[index] + 1 < SEGMENT_STATS_POSTERIORGRAM_BINS:
+            out[:, lo[index] + 1] += column * frac[index]
+    return out
+
+
+def _fold_to_notes(pg: np.ndarray) -> np.ndarray:
+    """(frames, 264) -> (frames, 88) note salience (sum sub-bins)."""
+    if pg.shape[0] == 0:
+        return np.zeros((0, _BP_NOTE_BINS), dtype=np.float64)
+    return pg.reshape(pg.shape[0], _BP_NOTE_BINS, SEGMENT_STATS_BINS_PER_SEMITONE).sum(axis=2)
+
+
+def _fold_to_pc_frames(pg: np.ndarray) -> np.ndarray:
+    """(frames, 264) -> (frames, 12) PC mass per frame."""
+    notes = _fold_to_notes(pg)
+    if notes.shape[0] == 0:
+        return np.zeros((0, 12), dtype=np.float64)
+    out = np.zeros((notes.shape[0], 12), dtype=np.float64)
+    for pc in range(12):
+        out[:, pc] = notes[:, _NOTE_PC == pc].sum(axis=1)
+    return out
+
+
+def posteriorgram_pc_histogram(posteriorgram: np.ndarray, tuning_cents: float = 0.0) -> np.ndarray:
+    """Tuning-shifted (12,) PC histogram of a BP posteriorgram."""
+    shifted = shift_posteriorgram(posteriorgram, tuning_cents)
+    return _fold_to_pc_frames(shifted).sum(axis=0)
+
+
+def _preset_steps(tonic_pc: int, mode: str) -> tuple[tuple[int, int], ...]:
+    if mode == "major":
+        sequences = (PRESET_MAJOR_OFFSETS,)
+    else:
+        sequences = (PRESET_MINOR_OFFSETS, PRESET_ANDALUSIAN_OFFSETS)
+    steps: set[tuple[int, int]] = set()
+    for sequence in sequences:
+        pcs = tuple((tonic_pc + offset) % 12 for offset in sequence)
+        for index, pc in enumerate(pcs):
+            steps.add((pc, pcs[(index + 1) % len(pcs)]))
+    return tuple(sorted(steps))
+
+
+def bass_transition_weight(
+    prev_pc: int,
+    next_pc: int,
+    *,
+    tonic_pc: int | None = None,
+    mode: str | None = None,
+) -> float:
+    """Starter transition weight between consecutive half-bar roots.
+
+    Same root ``0.6``; ``0.3`` when the step follows a preset
+    progression (minor/major/Andalusian relative to the tonic) or is
+    a diatonic neighbour step in the tonic's scale; else ``0.1``.
+    Without a tonic/mode prior only same/other apply. The presets
+    bias transitions only — they never force a root (see the
+    chromatic override in :func:`smooth_bass_roots`).
+    """
+    for value, name in ((prev_pc, "prev_pc"), (next_pc, "next_pc")):
+        if type(value) is not int or not 0 <= value <= 11:
+            raise ValueError(f"{name} must be an int PC in 0..11, got {value!r}")
+    if prev_pc == next_pc:
+        return BASS_TRANSITION_SAME
+    if tonic_pc is not None and mode in ("major", "minor"):
+        if (prev_pc, next_pc) in _preset_steps(tonic_pc, mode):
+            return BASS_TRANSITION_DIATONIC
+        scale = _MAJOR_SCALE_OFFSETS if mode == "major" else _MINOR_SCALE_OFFSETS
+        degrees = {offset: index for index, offset in enumerate(scale)}
+        prev_off = (prev_pc - tonic_pc) % 12
+        next_off = (next_pc - tonic_pc) % 12
+        if prev_off in degrees and next_off in degrees:
+            if (degrees[next_off] - degrees[prev_off]) % len(scale) in (1, len(scale) - 1):
+                return BASS_TRANSITION_DIATONIC
+    return BASS_TRANSITION_OTHER
+
+
+def smooth_bass_roots(
+    salience: np.ndarray,
+    *,
+    tonic_pc: int | None = None,
+    mode: str | None = None,
+) -> tuple[int | None, ...]:
+    """Viterbi-smooth per-step PC bass salience ``(steps, 12)``.
+
+    Emission score is ``log(salience + eps)``; transitions use
+    :func:`bass_transition_weight`. Afterwards the chromatic
+    override applies per step: when the best-emission PC beats the
+    smoothed PC's emission by more than
+    ``CHROMATIC_OVERRIDE_MARGIN``, the data PC wins (presets never
+    straitjacket strong data). All-zero rows yield ``None``.
+    """
+    sal = np.asarray(salience, dtype=np.float64)
+    if sal.ndim != 2 or sal.shape[1] != 12:
+        raise ValueError(f"salience must have shape (steps, 12), got {sal.shape}")
+    if not np.all(np.isfinite(sal)):
+        raise ValueError("salience contains non-finite values")
+    if sal.size and float(np.min(sal)) < 0.0:
+        raise ValueError("salience contains negative values")
+    if sal.shape[0] == 0:
+        return ()
+    log_trans = np.log(
+        np.array(
+            [
+                [bass_transition_weight(p, n, tonic_pc=tonic_pc, mode=mode) for n in range(12)]
+                for p in range(12)
+            ],
+            dtype=np.float64,
+        )
+    )
+    log_emit = np.log(sal + _VITERBI_EMISSION_EPS)
+    scores = log_emit[0].copy()
+    backpointers: list[np.ndarray] = []
+    for step in range(1, sal.shape[0]):
+        candidates = scores[:, None] + log_trans
+        best_prev = np.argmax(candidates, axis=0)
+        backpointers.append(best_prev)
+        scores = log_emit[step] + candidates[best_prev, np.arange(12)]
+    path = [0] * sal.shape[0]
+    path[-1] = int(np.argmax(scores))
+    for step in range(sal.shape[0] - 1, 0, -1):
+        path[step - 1] = int(backpointers[step - 1][path[step]])
+    hints: list[int | None] = []
+    for step, pc in enumerate(path):
+        if float(np.max(sal[step])) <= 0.0:
+            hints.append(None)
+            continue
+        best_pc = int(np.argmax(sal[step]))
+        if float(sal[step, best_pc] - sal[step, pc]) > CHROMATIC_OVERRIDE_MARGIN:
+            pc = best_pc
+        hints.append(pc)
+    return tuple(hints)
+
+
+def _bass_emissions(note_salience: np.ndarray) -> np.ndarray:
+    """(12,) bass emissions from one half-bar's mean note salience (88,).
+
+    The lowest salient pitch (mean salience >= ``0.5 x`` interval max)
+    anchors the register: each PC's emission is the salience of its
+    lowest qualifying note, decayed by ``1 / (1 + semitones above the
+    lowest salient pitch)`` (starter) so chord tones above the bass
+    do not outvote the bass note. Silent intervals are all-zero.
+    """
+    emissions = np.zeros(12, dtype=np.float64)
+    peak = float(np.max(note_salience)) if note_salience.size else 0.0
+    if peak < _BASS_SILENCE_SALIENCE:
+        return emissions
+    threshold = BASS_SALIENCE_REL_THRESHOLD * peak
+    qualifying = np.flatnonzero(note_salience >= threshold)
+    lowest = int(qualifying[0])
+    for pc in range(12):
+        candidates = [int(i) for i in qualifying if _NOTE_PC[i] == pc]
+        if not candidates:
+            continue
+        first = candidates[0]
+        emissions[pc] = float(note_salience[first]) / (1.0 + (first - lowest))
+    return emissions
+
+
+def _segment_tonic_estimate(histogram: np.ndarray) -> TonicEstimate:
+    centred = histogram - float(np.mean(histogram))
+    if float(np.dot(centred, centred)) == 0.0:
+        return TonicEstimate(
+            tonic_pc=None,
+            mode=None,
+            top2=(),
+            margin=0.0,
+            pc_histogram=histogram,
+            correlations=np.zeros(24, dtype=np.float64),
+        )
+    correlations = _template_correlations(histogram)
+    order = np.argsort(-correlations, kind="stable")
+    top2 = tuple(
+        KeyCandidate(
+            tonic_pc=_KEY_TEMPLATES[int(index)][0],
+            mode=_KEY_TEMPLATES[int(index)][1],
+            correlation=float(correlations[int(index)]),
+        )
+        for index in order[:2]
+    )
+    return TonicEstimate(
+        tonic_pc=top2[0].tonic_pc,
+        mode=top2[0].mode,
+        top2=top2,
+        margin=float(top2[0].correlation - top2[1].correlation),
+        pc_histogram=histogram,
+        correlations=correlations,
+    )
+
+
+def _grid_starts(first_start: float, step_s: float, duration_s: float) -> list[float]:
+    starts: list[float] = []
+    start = first_start
+    while start < duration_s:
+        starts.append(float(start))
+        start += step_s
+    return starts
+
+
+def _extract_bassline(
+    notes: tuple["NoteEvent", ...], bar_starts: list[float], bar_s: float
+) -> tuple[tuple[float, float, int], ...] | None:
+    events: list[tuple[float, float, int, float]] = []
+    for note in notes:
+        start = float(note.start)
+        duration = float(note.duration)
+        if math.isfinite(start) and math.isfinite(duration) and duration > 0.0:
+            events.append((start, duration, int(note.midi), float(note.confidence)))
+    min_duration = BASS_LINE_MIN_BARS * bar_s
+    selected: list[tuple[float, float, int]] = []
+    seen: set[tuple[float, float, int]] = set()
+    for bar_start in bar_starts:
+        bar_end = bar_start + bar_s
+        candidates = [
+            event
+            for event in events
+            if event[1] >= min_duration
+            and min(event[0] + event[1], bar_end) - max(event[0], bar_start) >= min_duration
+        ]
+        if not candidates:
+            continue
+        candidates.sort(key=lambda e: (e[2], -e[3], e[0]))
+        chosen = (candidates[0][0], candidates[0][1], candidates[0][2])
+        if chosen not in seen:
+            seen.add(chosen)
+            selected.append(chosen)
+    selected.sort(key=lambda item: (item[0], item[2]))
+    return tuple(selected) if selected else None
+
+
+def segment_stats(
+    transcription: "Transcription",
+    tempo: TempoEstimate,
+    *,
+    tuning_cents: float | None = None,
+    tonic: TonicEstimate | None = None,
+    duration_s: float | None = None,
+) -> SegmentStats:
+    """A5 segment stats from a T2.2 transcription on one segment.
+
+    ``transcription`` and ``tempo`` are segment-local (tempo's
+    ``bar_phase_s`` relative to the segment start, as A4 emits for a
+    segment window). ``tuning_cents`` (A3) shifts the posteriorgram
+    before PC folding; ``None`` means no shift. Bass roots are the
+    lowest salient pitch per phase-aligned half-bar, Viterbi-smoothed
+    with the A3 whole-track tonic (else the segment-local estimate)
+    as transition-prior reference only; a segment-local tonic that
+    disagrees with A3 is flagged via ``key_disagreement``, never
+    silently substituted. ``duration_s`` defaults to
+    ``frames / 86``. Raises ``ValueError`` on bad shapes/grids.
+    """
+    pg = _check_posteriorgram(transcription.posteriorgram)
+    if not math.isfinite(tempo.tempo_bpm) or tempo.tempo_bpm <= 0.0:
+        raise ValueError(f"tempo_bpm must be positive, got {tempo.tempo_bpm!r}")
+    if not math.isfinite(tempo.bar_phase_s) or tempo.bar_phase_s < 0.0:
+        raise ValueError(f"bar_phase_s must be >= 0, got {tempo.bar_phase_s!r}")
+    applied_tuning = 0.0 if tuning_cents is None else float(tuning_cents)
+    if not math.isfinite(applied_tuning):
+        raise ValueError(f"tuning_cents must be finite, got {tuning_cents!r}")
+    duration = pg.shape[0] / _BP_FPS if duration_s is None else float(duration_s)
+    if not math.isfinite(duration) or duration < 0.0:
+        raise ValueError(f"duration_s must be >= 0, got {duration_s!r}")
+
+    shifted = shift_posteriorgram(pg, applied_tuning)
+    pc_frames = _fold_to_pc_frames(shifted)
+    pc_hist = pc_frames.sum(axis=0)
+    segment_tonic = _segment_tonic_estimate(pc_hist)
+    disagree = tonic is not None and key_disagreement(tonic, segment_tonic)
+    prior_pc = tonic.tonic_pc if tonic is not None else segment_tonic.tonic_pc
+    prior_mode = tonic.mode if tonic is not None else segment_tonic.mode
+
+    bar_s = 4.0 * 60.0 / tempo.tempo_bpm
+    half_s = bar_s / 2.0
+    phase = tempo.bar_phase_s
+    first_half = phase - math.ceil(phase / half_s) * half_s if phase > 0.0 else 0.0
+    first_bar = phase - math.ceil(phase / bar_s) * bar_s if phase > 0.0 else 0.0
+    half_starts = _grid_starts(first_half, half_s, duration)
+    bar_starts = _grid_starts(first_bar, bar_s, duration)
+    frame_times = np.arange(pg.shape[0], dtype=np.float64) / _BP_FPS
+    note_frames = _fold_to_notes(shifted)
+
+    emissions = np.zeros((len(half_starts), 12), dtype=np.float64)
+    half_pc_hist: list[np.ndarray] = []
+    for index, start in enumerate(half_starts):
+        mask = (frame_times >= start) & (frame_times < start + half_s)
+        if mask.any():
+            emissions[index] = _bass_emissions(note_frames[mask].mean(axis=0))
+            row = pc_frames[mask].sum(axis=0)
+        else:
+            row = np.zeros(12, dtype=np.float64)
+        total = float(row.sum())
+        half_pc_hist.append(row / total if total > 0.0 else row)
+    hints = smooth_bass_roots(emissions, tonic_pc=prior_pc, mode=prior_mode)
+
+    changes = [0.0]
+    for index in range(1, len(half_pc_hist)):
+        changes.append(float(0.5 * np.abs(half_pc_hist[index] - half_pc_hist[index - 1]).sum()))
+    half_offset = int(round((first_bar - first_half) / half_s)) if half_starts else 0
+    slot_weights: list[float] = []
+    slot_energy: list[float] = []
+    frame_peak = shifted.max(axis=1) if pg.shape[0] else np.zeros(0, dtype=np.float64)
+    for bar_index, start in enumerate(bar_starts):
+        half_index = half_offset + 2 * bar_index
+        slot_weights.append(changes[half_index] if 0 <= half_index < len(changes) else 0.0)
+        mask = (frame_times >= start) & (frame_times < start + bar_s)
+        slot_energy.append(float(frame_peak[mask].mean()) if mask.any() else 0.0)
+
+    return SegmentStats(
+        pc_hist=pc_hist,
+        bass_root_hints=hints,
+        bassline=_extract_bassline(transcription.notes, bar_starts, bar_s),
+        slot_weights=tuple(slot_weights),
+        slot_energy=tuple(slot_energy),
+        tonic_pc=segment_tonic.tonic_pc,
+        mode=segment_tonic.mode,
+        key_disagreement=disagree,
+        tuning_cents=applied_tuning,
+    )
+
+
+def store_segment_stats(sidecar: "Sidecar", segment: "Segment", stats: SegmentStats) -> None:
+    """Write ``stats`` onto an existing sidecar segment record (in place).
+
+    Fields land on the segment (segment-local, like A4's tempo
+    fields); callers keep the segment record A2 appended. Raises
+    ``ValueError`` if ``segment`` is not in ``sidecar.segments``.
+    """
+    if not any(record is segment for record in sidecar.segments):
+        raise ValueError("segment is not a record of this sidecar")
+    segment.pc_hist = [float(value) for value in stats.pc_hist]
+    segment.bass_root_hints = list(stats.bass_root_hints)
+    segment.bassline = (
+        [[float(start), float(dur), int(midi)] for start, dur, midi in stats.bassline]
+        if stats.bassline is not None
+        else None
+    )
+    segment.slot_weights = [float(value) for value in stats.slot_weights]
+    segment.slot_energy = [float(value) for value in stats.slot_energy]
+
+
+# --- A6: 2-D confidence grid (issue #22) ------------------------------------
+# Appended after A5; A1-A5 above are unchanged. A6 consumes ONLY raw
+# scores already produced upstream -- T2.6 melody confidence + BP
+# contour voiced flags, A3 tonic margin, A5 bass-root hints (+ A3/A5
+# key disagreement), A2 edge, A3 tuning, A4 tempo confidence -- and
+# maps them onto melody_source x harmony_source -> rung. There is NO
+# speech gate and no IOI/rate input anywhere below: classifiers see
+# scores, not note timings, so a fast rap-like line with clear PCs is
+# judged by its melody confidence/contour coverage alone (DESIGN
+# C-28). The 9-cell mapping and filename suffixes are FROZEN (DESIGN
+# A5/A6 appendix); only thresholds may be re-tuned, by calibration.
+
+if TYPE_CHECKING:  # noqa: E402
+    from musso.sidecar import Segment, Sidecar  # noqa: E402
+
+__all__ += [
+    "GRID_BASS_AGREEMENT_DETECTED_MIN",
+    "GRID_BASS_AGREEMENT_FITTED_MIN",
+    "GRID_CONTOUR_VOICED_MIN",
+    "GRID_MELODY_TRANSCRIBED_MIN",
+    "GRID_RUNGS",
+    "GRID_SUFFIXES",
+    "GRID_TEMPO_LOW_CONFIDENCE_MAX",
+    "GRID_TONIC_DETECTED_MARGIN_MIN",
+    "GRID_TONIC_FITTED_MARGIN_MIN",
+    "GRID_TUNING_OFFSET_FLAG_CENTS",
+    "HARMONY_SOURCES",
+    "MELODY_SOURCES",
+    "RUNGS",
+    "ConfidenceGrid",
+    "bass_hint_agreement_from_hints",
+    "classify_harmony_source",
+    "classify_melody_source",
+    "confidence_grid",
+    "contour_voiced_fraction",
+    "rung_filename_suffix",
+    "rung_for",
+    "store_confidence_grid",
+]
+
+# Starter thresholds, calibrated by TBD:P0.8/V2 against the synthetic
+# benchmark (DESIGN A5/A6: "Grid thresholds ... TBD:P0.8/V2"). Every
+# grid threshold lives in this block; no other module redefines one.
+# Derivations from the raw scores' scales:
+# - melody confidence (T2.6) is a [0, 1] product (mean note conf x
+#   coverage x dominant share): 0.50 demands e.g. 0.8-mean-conf notes
+#   covering ~2/3 of the segment as the dominant line -- clear
+#   evidence a note head, not a guess, carries the melody.
+# - contour voiced fraction: BP contour frames are uniform-time, so
+#   the voiced fraction IS the contour's segment coverage; 0.30
+#   (a line present for ~1/3 of frames, rests excluded) is the
+#   lowest coverage from which contour notes are derivable at all.
+# - tonic margin (A3) is a correlation gap in [0, 2]: 0.15 = a
+#   clearly separated KS winner, 0.05 = any weak separation.
+# - bass-hint agreement (below) is a [0, 1] within-bar stability
+#   share: 0.75 = at least 3/4 of bars have a stable root,
+#   0.50 = at least half. Boundaries are inclusive (>= passes),
+#   except the tempo flag, which is strict (< passes as low).
+GRID_MELODY_TRANSCRIBED_MIN = 0.50
+GRID_CONTOUR_VOICED_MIN = 0.30
+GRID_TONIC_FITTED_MARGIN_MIN = 0.15
+GRID_TONIC_DETECTED_MARGIN_MIN = 0.05
+GRID_BASS_AGREEMENT_FITTED_MIN = 0.75
+GRID_BASS_AGREEMENT_DETECTED_MIN = 0.50
+# |tuning| >= 25 cents puts audio a quarter-tone toward the neighbour
+# pitch class, where PC folding gets unreliable -- flag only, the
+# rung mapping itself does not consume tuning.
+GRID_TUNING_OFFSET_FLAG_CENTS = 25.0
+# Same scale point A4 uses for its low-confidence unit (0.30).
+GRID_TEMPO_LOW_CONFIDENCE_MAX = _TEMPO_LOW_CONFIDENCE_THRESHOLD
+
+MELODY_SOURCES: tuple[str, ...] = ("transcribed", "contour", "chord-tone")
+HARMONY_SOURCES: tuple[str, ...] = ("fitted", "detected", "drone")
+RUNGS: tuple[str, ...] = ("L2", "L1", "L0")
+
+# Frozen 9-cell table (DESIGN section 8 / A5-A6 appendix): re-tuning
+# thresholds must never remap a cell without a Decision.
+GRID_RUNGS: dict[tuple[str, str], str] = {
+    ("transcribed", "fitted"): "L2",
+    ("transcribed", "detected"): "L2",
+    ("transcribed", "drone"): "L1",
+    ("contour", "fitted"): "L2",
+    ("contour", "detected"): "L2",
+    ("contour", "drone"): "L1",
+    ("chord-tone", "fitted"): "L1",
+    ("chord-tone", "detected"): "L1",
+    ("chord-tone", "drone"): "L0",
+}
+GRID_SUFFIXES: dict[str, str] = {"L2": "", "L1": "-L1", "L0": "-L0"}
+
+
+@dataclass(frozen=True)
+class ConfidenceGrid:
+    """A6 result for one segment: sources, rung, raw scores, flags.
+
+    ``melody_confidence`` echoes the T2.6 raw score (already persisted
+    by the transcription stage; A6 does not duplicate it in the
+    sidecar). ``edge`` snapshots the A2 segment edge flag (persisted
+    as ``segments.edge``, owned by A2); ``tuning_offset`` /
+    ``low_tempo_confidence`` are A6 flag snapshots taken at grid
+    time. ``None`` raw scores mean upstream had not run; they
+    classify as absent evidence, never as an error.
+    """
+
+    melody_source: str
+    harmony_source: str
+    rung: str
+    melody_confidence: float | None
+    contour_voiced_fraction: float | None
+    tonic_margin: float | None
+    bass_hint_agreement: float | None
+    edge: bool
+    tuning_offset: bool
+    low_tempo_confidence: bool
+
+
+def _grid_unit_score(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not math.isfinite(value):
+        raise ValueError(f"{name} must be finite or None, got {value!r}")
+    result = float(value)
+    if not 0.0 <= result <= 1.0:
+        raise ValueError(f"{name} must be in [0, 1], got {value!r}")
+    return result
+
+
+def _grid_margin(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not math.isfinite(value):
+        raise ValueError(f"tonic_margin must be finite or None, got {value!r}")
+    return float(value)
+
+
+def contour_voiced_fraction(voiced: list[bool] | tuple[bool, ...] | None) -> float | None:
+    """Contour coverage: voiced share of BP contour frames, or ``None``.
+
+    ``None``/empty input (T2.6 contour not persisted) yields ``None``.
+    Frames are uniform-time, so this share is the contour's coverage
+    of the segment -- the raw score :func:`classify_melody_source`
+    thresholds.
+    """
+    if not voiced:
+        return None
+    flags = cast("list[object] | tuple[object, ...]", voiced)  # object view: runtime guard
+    for flag in flags:
+        if not isinstance(flag, bool):
+            raise ValueError(f"contour voiced flags must be bools, got {type(flag).__name__}")
+    return sum(1 for flag in voiced if flag) / len(voiced)
+
+
+def bass_hint_agreement_from_hints(
+    hints: tuple[int | None, ...] | list[int | None],
+) -> float | None:
+    """Within-bar bass-hint agreement in [0, 1], or ``None`` if unusable.
+
+    Hints are per half-bar (A5), paired into bars as (0, 1), (2, 3),
+    ...; agreement is the share of complete pairs whose halves are
+    both present and equal (a stable bar root R1 can merge). A pair
+    touching a silent (``None``) half-bar disagrees. Fewer than one
+    complete pair yields ``None``; a trailing unpaired hint is
+    ignored by this score.
+    """
+    for hint in hints:
+        if hint is not None and (type(hint) is not int or not 0 <= hint <= 11):
+            raise ValueError(f"bass_root_hints must be PCs in 0..11 or None, got {hint!r}")
+    pairs = [(hints[i], hints[i + 1]) for i in range(0, len(hints) - 1, 2)]
+    if not pairs:
+        return None
+    agreeing = sum(1 for first, second in pairs if first is not None and first == second)
+    return agreeing / len(pairs)
+
+
+def classify_melody_source(
+    melody_confidence: float | None,
+    contour_voiced_fraction: float | None,
+) -> str:
+    """Melody source from raw scores (pure; boundaries inclusive).
+
+    ``"transcribed"`` at/above ``GRID_MELODY_TRANSCRIBED_MIN``;
+    else ``"contour"`` at/above ``GRID_CONTOUR_VOICED_MIN`` voiced
+    coverage; else ``"chord-tone"`` (no usable line -- downstream
+    falls back to chord tones). ``None`` scores count as absent
+    evidence (0.0), never an error.
+    """
+    melody = _grid_unit_score(melody_confidence, "melody_confidence")
+    contour = _grid_unit_score(contour_voiced_fraction, "contour_voiced_fraction")
+    if melody is not None and melody >= GRID_MELODY_TRANSCRIBED_MIN:
+        return "transcribed"
+    if contour is not None and contour >= GRID_CONTOUR_VOICED_MIN:
+        return "contour"
+    return "chord-tone"
+
+
+def classify_harmony_source(
+    *,
+    tonic_margin: float | None = None,
+    bass_hint_agreement: float | None = None,
+    key_disagreement: bool = False,
+) -> str:
+    """Harmony source from raw scores (pure; boundaries inclusive).
+
+    ``"fitted"`` requires BOTH evidences at fitted level (tonic
+    margin and bass-hint agreement) and no A3-vs-A5 key disagreement
+    -- a fitted progression claim needs a separated tonic AND stable
+    detected roots agreeing with it. ``"detected"`` needs EITHER
+    evidence at detected level (roots/tonic found, fit unproven).
+    Otherwise ``"drone"``. ``None`` scores count as absent evidence.
+    """
+    margin = _grid_margin(tonic_margin)
+    agreement = _grid_unit_score(bass_hint_agreement, "bass_hint_agreement")
+    if (
+        not key_disagreement
+        and margin is not None
+        and margin >= GRID_TONIC_FITTED_MARGIN_MIN
+        and agreement is not None
+        and agreement >= GRID_BASS_AGREEMENT_FITTED_MIN
+    ):
+        return "fitted"
+    if (margin is not None and margin >= GRID_TONIC_DETECTED_MARGIN_MIN) or (
+        agreement is not None and agreement >= GRID_BASS_AGREEMENT_DETECTED_MIN
+    ):
+        return "detected"
+    return "drone"
+
+
+def rung_for(melody_source: str, harmony_source: str) -> str:
+    """Frozen 9-cell rung for a source pair; ``ValueError`` off-vocabulary."""
+    if melody_source not in MELODY_SOURCES:
+        raise ValueError(f"melody_source must be one of {MELODY_SOURCES}, got {melody_source!r}")
+    if harmony_source not in HARMONY_SOURCES:
+        raise ValueError(f"harmony_source must be one of {HARMONY_SOURCES}, got {harmony_source!r}")
+    return GRID_RUNGS[(melody_source, harmony_source)]
+
+
+def rung_filename_suffix(rung: str) -> str:
+    """Filename suffix for a rung: L2 ``""``, L1 ``"-L1"``, L0 ``"-L0"``."""
+    if rung not in GRID_SUFFIXES:
+        raise ValueError(f"rung must be one of {RUNGS}, got {rung!r}")
+    return GRID_SUFFIXES[rung]
+
+
+def confidence_grid(
+    *,
+    melody_confidence: float | None = None,
+    contour_voiced_fraction: float | None = None,
+    tonic_margin: float | None = None,
+    bass_hint_agreement: float | None = None,
+    key_disagreement: bool = False,
+    edge: bool = False,
+    tuning_cents: float | None = None,
+    tempo_confidence: float | None = None,
+) -> ConfidenceGrid:
+    """Run both classifiers + the frozen table; snapshot the flags.
+
+    Flags are snapshots, not rung inputs: ``tuning_offset`` when
+    ``|tuning_cents| >= GRID_TUNING_OFFSET_FLAG_CENTS`` (``False``
+    when tuning is unknown), ``low_tempo_confidence`` when
+    ``tempo_confidence < GRID_TEMPO_LOW_CONFIDENCE_MAX`` (strict;
+    ``False`` when unknown). ``edge`` echoes the A2 segment flag.
+    """
+    melody = _grid_unit_score(melody_confidence, "melody_confidence")
+    contour = _grid_unit_score(contour_voiced_fraction, "contour_voiced_fraction")
+    margin = _grid_margin(tonic_margin)
+    agreement = _grid_unit_score(bass_hint_agreement, "bass_hint_agreement")
+    tempo = _grid_unit_score(tempo_confidence, "tempo_confidence")
+    tuning: float | None = None
+    if tuning_cents is not None:
+        if isinstance(tuning_cents, bool) or not math.isfinite(tuning_cents):
+            raise ValueError(f"tuning_cents must be finite or None, got {tuning_cents!r}")
+        tuning = float(tuning_cents)
+    melody_source = classify_melody_source(melody, contour)
+    harmony_source = classify_harmony_source(
+        tonic_margin=margin,
+        bass_hint_agreement=agreement,
+        key_disagreement=key_disagreement,
+    )
+    return ConfidenceGrid(
+        melody_source=melody_source,
+        harmony_source=harmony_source,
+        rung=rung_for(melody_source, harmony_source),
+        melody_confidence=melody,
+        contour_voiced_fraction=contour,
+        tonic_margin=margin,
+        bass_hint_agreement=agreement,
+        edge=bool(edge),
+        tuning_offset=tuning is not None and abs(tuning) >= GRID_TUNING_OFFSET_FLAG_CENTS,
+        low_tempo_confidence=tempo is not None and tempo < GRID_TEMPO_LOW_CONFIDENCE_MAX,
+    )
+
+
+def store_confidence_grid(sidecar: "Sidecar", segment: "Segment", grid: ConfidenceGrid) -> None:
+    """Write ``grid`` onto an existing sidecar segment record (in place).
+
+    Writes the A6-owned fields only (sources, rung, raw contour /
+    margin / agreement scores, and the tuning/tempo flag snapshots).
+    ``segments.melody_confidence`` stays owned by the transcription
+    stage and ``segments.edge`` by A2 -- run/store those first; this
+    function neither overwrites nor duplicates them. Raises
+    ``ValueError`` if ``segment`` is not in ``sidecar.segments``.
+    """
+    if not any(record is segment for record in sidecar.segments):
+        raise ValueError("segment is not a record of this sidecar")
+    segment.melody_source = grid.melody_source
+    segment.harmony_source = grid.harmony_source
+    segment.rung = grid.rung
+    segment.contour_voiced_fraction = grid.contour_voiced_fraction
+    segment.tonic_margin = grid.tonic_margin
+    segment.bass_hint_agreement = grid.bass_hint_agreement
+    segment.tuning_offset = grid.tuning_offset
+    segment.low_tempo_confidence = grid.low_tempo_confidence
+
+
+# --- A2b: vocal self-similarity term (issue #21) ---------------------------
+# Appended after A5; A2 scoring above is untouched. A2b is a rescoring
+# wrapper (refactor-free composition): run A2, then add a vocal term per
+# candidate. It proposes no new spans and re-runs no NMS, so a span A2 did
+# not propose cannot be promoted (documented starter limitation; P0.8/V2/V6
+# own the weight and any proposal-stage change).
+#
+# Vocal sequence: an RMVPE F0 track (T2.5 ``rmvpe_contour``: median-filtered
+# F0 at 100 fps, 0 Hz = unvoiced) -> chroma-like pitch-class rows on the A2
+# aggregation grid. Window ``i`` covers ``[i*window_s, (i+1)*window_s)`` --
+# the same grid as ``AggregatedFrames`` -- and its row is the pitch-class
+# histogram (nearest MIDI, gated to the A1 MIDI 21-108 band, folded to PC)
+# over voiced frames only, normalised to sum 1. Windows with no voiced
+# frame are zero rows. ``voiced`` defaults to ``f0 > 0`` (RMVPE decode
+# already thresholds salience into 0 Hz); an explicit mask ANDs with it.
+#
+# Repeated-contour count (precise starter definition, reusing A2's run
+# machinery and constants so the vocal term is commensurate with the base
+# score): cosine SSM over the vocal rows (zero rows score 0 against
+# everything); diagonal runs are maximal lag diagonals with every step
+# >= ``RECURRENCE_THRESHOLD``, lag ``RECURRENCE_LAG_MIN_S``-
+# ``RECURRENCE_LAG_MAX_S``, run length >= ``MIN_RUN_S`` (frame counts via
+# ``window_s``, exactly as A2). A repeat of candidate ``[s, e)`` is a start
+# ``r != s`` aligned by such a run whose remaining run context from ``s``
+# covers the full candidate length ``e - s`` (forward side) or from
+# ``r = s - lag`` (backward side). Distinct repeats are thinned greedily
+# ascending to starts >= ``REPEAT_MIN_SEPARATION_S`` apart, as in A2. The
+# term added is ``weight x distinct_repeats x min(duration_s,
+# MAX_CANDIDATE_S)`` with starter ``weight`` 1.0 (DESIGN A2b; calibration
+# owner V2/V6, weight owner P0.8) -- the same units as the A2 base score,
+# where a raw count would be negligible beside base scores in the tens.
+# A candidate span containing an unvoiced window cannot repeat in full
+# (every step must pass), which is the intended chorus signature: sung
+# spans repeat, instrumental/unvoiced spans do not. Ranking after rescoring
+# is A2's (-score, start_s, start_frame); each result records its breakdown
+# (``base_score``, ``vocal_repeats``, ``vocal_term``).
+
+if TYPE_CHECKING:  # noqa: E402
+    from musso.transcription import RmvpeContour, RmvpeTranscription  # noqa: E402
+
+__all__ += [
+    "VOCAL_TERM_WEIGHT",
+    "VocalSegmentCandidate",
+    "segment_candidates_with_vocal",
+    "segment_candidates_with_vocal_from_pcm",
+    "vocal_chroma_from_f0",
+    "vocal_repeat_count",
+    "vocal_repeat_term",
+]
+
+VOCAL_TERM_WEIGHT = 1.0  # starter, DESIGN A2b (P0.8 owns, V2/V6 calibrate)
+_VOCAL_FRAME_DT_S = 0.01  # RMVPE hop 160/16000 s; duplicated, import-light (A5 precedent)
+
+
+@dataclass(frozen=True)
+class VocalSegmentCandidate:
+    """One A2 candidate plus its A2b vocal breakdown.
+
+    ``candidate`` is the untouched A2 record (its ``score`` is the base
+    score); ``score`` here is the rescored total
+    ``base_score + vocal_term``.
+    """
+
+    candidate: SegmentCandidate
+    base_score: float
+    vocal_repeats: int  # distinct repeated contours aligned to the span
+    vocal_term: float  # weight x vocal_repeats x min(duration_s, 32 s)
+
+    @property
+    def score(self) -> float:
+        """Rescored total: base A2 score plus the vocal term."""
+        return self.base_score + self.vocal_term
+
+    @property
+    def start_s(self) -> float:
+        return self.candidate.start_s
+
+    @property
+    def end_s(self) -> float:
+        return self.candidate.end_s
+
+    @property
+    def duration_s(self) -> float:
+        return self.candidate.duration_s
+
+
+def _check_vocal_weight(weight: float) -> float:
+    value = float(weight)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"weight must be finite and >= 0, got {weight!r}")
+    return value
+
+
+def vocal_chroma_from_f0(
+    f0_hz: np.ndarray,
+    *,
+    voiced: np.ndarray | None = None,
+    frame_dt_s: float = _VOCAL_FRAME_DT_S,
+    window_s: float = AGGREGATION_WINDOW_S,
+    n_windows: int | None = None,
+) -> np.ndarray:
+    """Pitch-class rows ``(n_windows, 12)`` from an F0 track (0 = unvoiced).
+
+    Frame ``k`` starts at ``k * frame_dt_s`` and lands in window
+    ``floor(k * frame_dt_s / window_s)`` -- the A2 aggregation grid, so
+    window ``i`` aligns with ``AggregatedFrames`` row ``i``. Only voiced
+    frames contribute (``f0 > 0``, ANDed with ``voiced`` when given, and
+    gated to MIDI 21-108 as in A1); each non-empty row is normalised to
+    sum 1 and empty windows stay zero. ``n_windows`` defaults to the track
+    span; a larger value zero-pads, a smaller one truncates (the rescoring
+    wrapper passes the analysis row count to force grid alignment).
+    """
+    track = np.asarray(f0_hz, dtype=np.float64)
+    if track.ndim != 1:
+        raise ValueError(f"f0_hz must be 1-D, got shape {track.shape}")
+    if not np.all(np.isfinite(track)):
+        raise ValueError("f0_hz contains non-finite values")
+    if track.size and float(np.min(track)) < 0.0:
+        raise ValueError("f0_hz must be >= 0 (0 = unvoiced)")
+    dt = float(frame_dt_s)
+    win = float(window_s)
+    if not math.isfinite(dt) or dt <= 0.0:
+        raise ValueError(f"frame_dt_s must be positive and finite, got {frame_dt_s!r}")
+    if not math.isfinite(win) or win <= 0.0:
+        raise ValueError(f"window_s must be positive and finite, got {window_s!r}")
+    mask = track > 0.0
+    if voiced is not None:
+        voice = np.asarray(voiced)
+        if voice.shape != track.shape:
+            raise ValueError(f"voiced shape {voice.shape} != f0 shape {track.shape}")
+        if np.issubdtype(voice.dtype, np.floating) and not np.all(np.isfinite(voice)):
+            raise ValueError("voiced contains non-finite values")
+        mask &= voice.astype(bool, copy=False)
+    if n_windows is None:
+        span = int(track.shape[0]) * dt
+        rows = int(math.ceil(span / win - 1e-9)) if span > 0.0 else 0
+    else:
+        if isinstance(n_windows, bool) or int(n_windows) != n_windows or int(n_windows) < 0:
+            raise ValueError(f"n_windows must be a non-negative int, got {n_windows!r}")
+        rows = int(n_windows)
+    counts = np.zeros((rows, 12), dtype=np.float64)
+    if rows and np.any(mask):
+        midi_float = 69.0 + 12.0 * np.log2(track[mask] / 440.0)
+        midi = np.rint(midi_float).astype(np.int64)
+        in_band = (midi >= CHROMA_MIDI_LOW) & (midi <= CHROMA_MIDI_HIGH)
+        frame_index = np.flatnonzero(mask)[in_band]
+        windows = np.floor(frame_index.astype(np.float64) * dt / win).astype(np.int64)
+        inside = windows < rows
+        np.add.at(counts, (windows[inside], midi[in_band][inside] % 12), 1.0)
+    totals = counts.sum(axis=1, keepdims=True)
+    return np.divide(counts, totals, out=np.zeros_like(counts), where=totals > 0.0)
+
+
+def _vocal_ssm(vocal_chroma: np.ndarray) -> np.ndarray:
+    """Cosine SSM over vocal rows (zero rows score 0 against everything)."""
+    norms = np.linalg.norm(vocal_chroma, axis=1, keepdims=True)
+    unit = np.divide(vocal_chroma, norms, out=np.zeros_like(vocal_chroma), where=norms > 0.0)
+    return unit @ unit.T
+
+
+def _vocal_repeats_from_ssm(
+    ssm: np.ndarray, start_frame: int, end_frame: int, window_s: float
+) -> int:
+    """Distinct run-aligned repeats of ``[start_frame, end_frame)``.
+
+    See the section header for the precise definition (A2 constants,
+    full-candidate-length run context, >=16 s thinning of repeat starts).
+    """
+    length = end_frame - start_frame
+    min_run_frames = _ceil_frame_count(MIN_RUN_S, window_s)
+    if length < min_run_frames:
+        return 0
+    lag_min = _ceil_frame_count(RECURRENCE_LAG_MIN_S, window_s)
+    lag_max = _floor_frame_count(RECURRENCE_LAG_MAX_S, window_s)
+    repeats: set[int] = set()
+    for lag in range(lag_min, lag_max + 1):
+        for run_start, run_length in _diagonal_runs(ssm, lag, min_run_frames):
+            run_end = run_start + run_length
+            # Forward: candidate start lies in the run with >= length
+            # context remaining; its repeat starts one lag later.
+            if run_start <= start_frame <= run_end - length:
+                repeats.add(start_frame + lag)
+            # Backward: candidate is the run's right side (its repeat
+            # starts one lag earlier, at >= run_start, with >= length of
+            # run context remaining from that repeat start).
+            if run_start + lag <= start_frame <= run_end - length + lag:
+                repeats.add(start_frame - lag)
+    distinct = 0
+    last_kept: int | None = None
+    for repeat in sorted(repeats):
+        if last_kept is None or ((repeat - last_kept) * window_s >= REPEAT_MIN_SEPARATION_S - 1e-9):
+            distinct += 1
+            last_kept = repeat
+    return distinct
+
+
+def vocal_repeat_count(
+    vocal_chroma: np.ndarray,
+    start_frame: int,
+    end_frame: int,
+    *,
+    window_s: float = AGGREGATION_WINDOW_S,
+) -> int:
+    """Distinct repeated contours aligned to a candidate span.
+
+    ``vocal_chroma`` is ``(n_windows, 12)`` on the A2 grid (see
+    :func:`vocal_chroma_from_f0`); ``[start_frame, end_frame)`` indexes it.
+    Returns 0 when the span is shorter than the A2 minimum run (8 s).
+    """
+    chroma = np.asarray(vocal_chroma, dtype=np.float64)
+    if chroma.ndim != 2 or chroma.shape[1] != 12:
+        raise ValueError(f"vocal_chroma must have shape (n_windows, 12), got {chroma.shape}")
+    if not np.all(np.isfinite(chroma)):
+        raise ValueError("vocal_chroma contains non-finite values")
+    win = float(window_s)
+    if not math.isfinite(win) or win <= 0.0:
+        raise ValueError(f"window_s must be positive and finite, got {window_s!r}")
+    start = _check_frame_index(start_frame, "start_frame")
+    end = _check_frame_index(end_frame, "end_frame")
+    if not 0 <= start < end <= int(chroma.shape[0]):
+        raise ValueError(
+            f"need 0 <= start_frame < end_frame <= {chroma.shape[0]}, got [{start}, {end})"
+        )
+    return _vocal_repeats_from_ssm(_vocal_ssm(chroma), start, end, win)
+
+
+def vocal_repeat_term(
+    f0_hz: np.ndarray,
+    start_frame: int,
+    end_frame: int,
+    *,
+    voiced: np.ndarray | None = None,
+    frame_dt_s: float = _VOCAL_FRAME_DT_S,
+    window_s: float = AGGREGATION_WINDOW_S,
+    weight: float = VOCAL_TERM_WEIGHT,
+) -> float:
+    """Weighted vocal term for one span: ``weight x repeats x min(dur, 32)``.
+
+    Pure F0-in/term-out form of the A2b definition (section header);
+    ``vocal_repeat_count`` on :func:`vocal_chroma_from_f0` output.
+    """
+    value = _check_vocal_weight(weight)
+    win = float(window_s)
+    chroma = vocal_chroma_from_f0(f0_hz, voiced=voiced, frame_dt_s=frame_dt_s, window_s=win)
+    repeats = vocal_repeat_count(chroma, start_frame, end_frame, window_s=win)
+    start = _check_frame_index(start_frame, "start_frame")
+    end = _check_frame_index(end_frame, "end_frame")
+    return float(value * repeats * min((end - start) * win, MAX_CANDIDATE_S))
+
+
+def _f0_source_parts(source: object, frame_dt_s: float | None) -> tuple[np.ndarray, float]:
+    """``(f0 track, frame_dt_s)`` from an ndarray or RMVPE contour result."""
+    source_name = type(source).__name__
+    contour: object = getattr(source, "contour", source)
+    f0: Any = getattr(contour, "f0_hz", None)
+    if f0 is None and isinstance(source, np.ndarray):
+        f0 = np.asarray(source, dtype=np.float64)  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # duck-typed source
+    if f0 is None:
+        raise TypeError(
+            "f0_source must be an F0 track array or an RMVPE contour/"
+            f"transcription result, got {source_name}"
+        )
+    if frame_dt_s is not None:
+        dt = float(frame_dt_s)
+    else:
+        dt = float(getattr(contour, "frame_dt_s", _VOCAL_FRAME_DT_S))
+    if not math.isfinite(dt) or dt <= 0.0:
+        raise ValueError(f"frame_dt_s must be positive and finite, got {dt!r}")
+    return np.asarray(f0, dtype=np.float64), dt
+
+
+def segment_candidates_with_vocal(
+    analysis: CoarseAnalysis,
+    f0_source: "np.ndarray | RmvpeContour | RmvpeTranscription",
+    *,
+    voiced: np.ndarray | None = None,
+    frame_dt_s: float | None = None,
+    weight: float = VOCAL_TERM_WEIGHT,
+) -> tuple[VocalSegmentCandidate, ...]:
+    """A2 candidates rescored with the A2b vocal term (rank order).
+
+    Composition only: runs :func:`segment_candidates` unchanged, builds
+    the vocal pitch-class sequence from ``f0_source`` (an F0 track array
+    at ``frame_dt_s`` -- default 0.01 s, the RMVPE hop -- or a T2.5
+    ``RmvpeContour``/``RmvpeTranscription``, whose own ``frame_dt_s`` is
+    then used) on the analysis aggregation grid, and adds
+    ``weight`` x the span's vocal term (section header) to each base
+    score. ``weight=0`` reproduces the base ranking exactly. Empty A2
+    output stays empty. Results carry the breakdown
+    (``base_score``/``vocal_repeats``/``vocal_term``); ranking is
+    (-score, start_s, start_frame) as in A2.
+    """
+    value = _check_vocal_weight(weight)
+    base = segment_candidates(analysis)
+    if not base:
+        return ()
+    f0, dt = _f0_source_parts(f0_source, frame_dt_s)
+    aggregated = analysis.aggregated
+    vocal = vocal_chroma_from_f0(
+        f0,
+        voiced=voiced,
+        frame_dt_s=dt,
+        window_s=aggregated.window_s,
+        n_windows=int(aggregated.chroma.shape[0]),
+    )
+    ssm = _vocal_ssm(vocal)
+    scored: list[VocalSegmentCandidate] = []
+    for candidate in base:
+        repeats = _vocal_repeats_from_ssm(
+            ssm, candidate.start_frame, candidate.end_frame, aggregated.window_s
+        )
+        term = value * repeats * min(candidate.duration_s, MAX_CANDIDATE_S)
+        scored.append(
+            VocalSegmentCandidate(
+                candidate=candidate,
+                base_score=float(candidate.score),
+                vocal_repeats=repeats,
+                vocal_term=float(term),
+            )
+        )
+    return tuple(
+        sorted(
+            scored,
+            key=lambda item: (-item.score, item.candidate.start_s, item.candidate.start_frame),
+        )
+    )
+
+
+def segment_candidates_with_vocal_from_pcm(
+    analysis: CoarseAnalysis,
+    pcm: np.ndarray,
+    *,
+    weight: float = VOCAL_TERM_WEIGHT,
+    sample_rate: int = SAMPLE_RATE,
+) -> tuple[VocalSegmentCandidate, ...]:
+    """A2 candidates rescored from raw PCM via the T2.5 RMVPE contour.
+
+    Runs :func:`musso.transcription.rmvpe_contour` (lazy import; model
+    failure there prints one stderr line and returns ``None``) and feeds
+    its contour to :func:`segment_candidates_with_vocal`. On model
+    failure every vocal term is 0 -- the base ranking is kept and a
+    warning is logged -- mirroring the transcription failure policy.
+    Bad PCM/sample-rate input raises, as in ``rmvpe_contour``.
+    """
+    if sample_rate != SAMPLE_RATE:
+        raise ValueError(f"sample_rate must be {SAMPLE_RATE}, got {sample_rate}")
+    value = _check_vocal_weight(weight)
+    from musso.transcription import rmvpe_contour  # noqa: E402  # lazy, see header
+
+    contour = rmvpe_contour(pcm, sample_rate)
+    if contour is None:
+        logger.warning(
+            "RMVPE contour unavailable; vocal term is 0 for every candidate (base ranking kept)"
+        )
+        return segment_candidates_with_vocal(analysis, np.empty(0), weight=value)
+    return segment_candidates_with_vocal(analysis, contour, weight=value)
