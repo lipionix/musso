@@ -1,24 +1,10 @@
 # Musso — current spec (P0.1 consolidation)
 
-Status: single current spec. Supersedes `.research/` 03 and 04 in full; amends
-them per 05, 06, 07, 08. `.research/` is a local-only dossier (gitignored) and
-is not shipped; this file is the sole spec source from here on.
+Status: single current spec; sole spec source for this repo.
 
-Winner rule (binding, resolves all conflicts between sources):
-
-```
-08 > 07 > 06 > 05 > 04/03 > 01/02 > README
-```
-
-Explicit fix of the 07-ranks-itself defect: 07 §1 ranked only
-`06 > 05 > 04/03` and never ranked 07 itself, even though 07 amends 05
-(tempo, onsets, sample rate, reverb). 08's header restated the rule as
-`07 > 06 > 05 > 04/03`. Consolidated rule: **08 > 07 > 06 > 05 > 04/03** —
-07 outranks 06 where they conflict, and 08 outranks both. Owner decisions in
-GitHub issue #1 (protocol, invariants, glossary) override this file where
-they differ; in particular benchmarks use generated synthetic fixtures only
-(no reference audio, no local corpora), which replaces 08 C3's local-audio
-benchmark with the same metric definitions applied to synthetic fixtures.
+Owner decisions in GitHub issue #1 (protocol, invariants, glossary) override
+this file where they differ; in particular benchmarks use generated synthetic
+fixtures only (no reference audio, no local corpora).
 
 Every numeric value below is a starter unless marked frozen. Starters carry
 an owner (`TBD:<task>`) and are marked `calibration: P0.8/V2 owns
@@ -197,21 +183,21 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
     record numbers without gating. Process pool 2–4 workers;
     `intra_op_num_threads=1` per worker (08 LOW).
 
-## Synth (renderer spec; musso-owned, ported from staged recipes + audit corrections)
+## Synth (renderer spec; musso-owned)
 
 Frozen timbre fingerprints (deviations only via the named fixes):
 
 - **Primitives.** JS-rounding everywhere (`floor(x+0.5)`, never
   bankers rounding); tri4 asymmetric levels kept verbatim
   (`round((4*|frac(ph)−0.5|−1)*7.5)/7.5`); pulse raw
-  `frac(ph) < duty ? +1 : −1` (synth.ts), zero-meaned per duty by
+  `frac(ph) < duty ? +1 : −1`, zero-meaned per duty by
   subtracting `(2·duty−1)` (spectrum-transparent fix for DC offset;
-  harmonic magnitudes unchanged); bitcrush (synth.ts)
+  harmonic magnitudes unchanged); bitcrush
   `s = 2^max(1,bits−1) − 0.5`, `js_round(clamp(x,−1,1)·s)/s` (clamp
   before rounding, no dither); phases integrated by cumsum
   for **all** voices (pad and lead/bells — the old bell chirp bug);
   1-pole LP `a = 1−exp(−2π·fc/sr)` with carried state; LFSR exact
-  algorithm (synth.ts `createLfsr`, 15-bit register both modes):
+  algorithm (`createLfsr`, 15-bit register both modes):
   `reg = seed & 0x7fff || 1`, `acc = 0`, `out = +1`, tap = 1 (mode 15)
   / 6 (mode 7); per sample `acc += max(1,hz)/sr`, then while
   `acc >= 1`: `acc -= 1`, `fb = (reg ^ (reg >> tap)) & 1`,
