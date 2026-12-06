@@ -377,3 +377,283 @@ def mean_centroid_hz(centroid_hz: np.ndarray, start: int, end: int) -> float:
     if not 0 <= start < end <= centroid_hz.shape[0]:
         raise ValueError(f"need 0 <= start < end <= {centroid_hz.shape[0]}, got [{start}, {end})")
     return float(np.mean(centroid_hz[start:end], dtype=np.float64))
+
+
+# ---------------------------------------------------------------------------
+# A3 (issue #17): whole-track tonic + tuning. Appended section; the A1
+# coarse pass above is untouched and its chroma stays UNMAPPED here --
+# estimating tuning is A3's job, applying it remains A5's.
+# ---------------------------------------------------------------------------
+
+__all__ += [
+    "KS_MAJOR_PROFILE",
+    "KS_MINOR_PROFILE",
+    "TUNING_FMAX_HZ",
+    "TUNING_FMIN_HZ",
+    "TUNING_MAX_FLATNESS",
+    "TUNING_MIN_REL_MAGNITUDE",
+    "TUNING_TOP_N",
+    "KeyCandidate",
+    "TonicEstimate",
+    "WholeTrackKeyAnalysis",
+    "analyze_tonic_tuning",
+    "correlate_key_templates",
+    "estimate_tonic",
+    "estimate_tuning_cents",
+    "key_disagreement",
+    "ks_template",
+    "pc_histogram",
+]
+
+# Krumhansl-Kessler key profiles (DESIGN appendix "KS templates (A3)",
+# frozen published values; index = pitch class relative to tonic).
+KS_MAJOR_PROFILE: tuple[float, ...] = (
+    6.35,
+    2.23,
+    3.48,
+    2.33,
+    4.38,
+    4.09,
+    2.52,
+    5.19,
+    2.39,
+    3.66,
+    2.29,
+    2.88,
+)
+KS_MINOR_PROFILE: tuple[float, ...] = (
+    6.33,
+    2.68,
+    3.52,
+    5.38,
+    2.60,
+    3.53,
+    2.54,
+    4.75,
+    3.98,
+    2.69,
+    3.34,
+    3.17,
+)
+
+# Tuning estimate (DESIGN appendix A1-A3): median signed cents distance
+# to the nearest semitone grid over strong peaks. "Strong" = among the
+# top-`TUNING_TOP_N` peaks of a frame and at least
+# `TUNING_MIN_REL_MAGNITUDE` x that frame's strongest peak -- the
+# relative floor keeps Hann sidelobe maxima (about -31 dB, i.e. ~0.03x)
+# out of a median that pure tones would otherwise dominate with
+# off-grid artifacts. Starter values; V2/V6 calibrate.
+TUNING_TOP_N = 5
+TUNING_FMIN_HZ = 100.0
+TUNING_FMAX_HZ = 2000.0
+TUNING_MAX_FLATNESS = 0.3
+TUNING_MIN_REL_MAGNITUDE = 0.1
+
+
+@dataclass(frozen=True)
+class KeyCandidate:
+    """One tonic/mode candidate and its KS correlation in [-1, 1]."""
+
+    tonic_pc: int  # 0..11, C=0
+    mode: str  # "major" | "minor"
+    correlation: float
+
+
+@dataclass(frozen=True)
+class TonicEstimate:
+    """Whole-track tonic estimate from the duration-weighted PC histogram.
+
+    Undefined (silence / empty / flat histogram): ``tonic_pc`` and
+    ``mode`` are ``None``, ``top2`` is empty, ``margin`` 0.0, and every
+    correlation 0.0 -- defined values, never NaN. ``correlations`` holds
+    all 24 template correlations in ``_KEY_TEMPLATES`` order (major
+    tonics pc 0-11, then minor tonics pc 0-11) for downstream posterior
+    use. ``margin`` is top1 minus top2 correlation.
+    """
+
+    tonic_pc: int | None
+    mode: str | None
+    top2: tuple[KeyCandidate, ...]
+    margin: float
+    pc_histogram: np.ndarray  # (12,) duration-weighted, unnormalised
+    correlations: np.ndarray  # (24,) in template order
+
+
+@dataclass(frozen=True)
+class WholeTrackKeyAnalysis:
+    """A3 output bundle: tonic estimate + global tuning offset."""
+
+    tonic: TonicEstimate
+    tuning_cents: float | None  # None when no frame/peak qualifies
+
+
+def ks_template(tonic_pc: int, mode: str) -> np.ndarray:
+    """24-vector KS template for ``tonic_pc``/``mode`` (DESIGN rotation rule)."""
+    if type(tonic_pc) is not int or not 0 <= tonic_pc <= 11:
+        raise ValueError(f"tonic_pc must be an int in 0..11, got {tonic_pc!r}")
+    if mode == "major":
+        base = np.asarray(KS_MAJOR_PROFILE, dtype=np.float64)
+    elif mode == "minor":
+        base = np.asarray(KS_MINOR_PROFILE, dtype=np.float64)
+    else:
+        raise ValueError(f"mode must be 'major' or 'minor', got {mode!r}")
+    return np.roll(base, tonic_pc)
+
+
+_KEY_TEMPLATES: tuple[tuple[int, str, np.ndarray], ...] = tuple(
+    (pc, mode, ks_template(pc, mode)) for mode in ("major", "minor") for pc in range(12)
+)
+_KEY_TEMPLATE_CENTRED: tuple[np.ndarray, ...] = tuple(
+    vector - float(np.mean(vector)) for _, _, vector in _KEY_TEMPLATES
+)
+
+
+def correlate_key_templates(histogram: np.ndarray) -> tuple[KeyCandidate, ...]:
+    """All 24 KS correlations for a 12-bin PC histogram, best first.
+
+    Pearson correlation per template; a zero-norm or zero-variance
+    histogram yields 0.0 for every template (never NaN). Ties keep
+    template order (major pc 0-11, then minor pc 0-11).
+    """
+    hist = np.asarray(histogram, dtype=np.float64)
+    if hist.shape != (12,):
+        raise ValueError(f"histogram must have shape (12,), got {hist.shape}")
+    if not np.all(np.isfinite(hist)):
+        raise ValueError("histogram contains non-finite values")
+    correlations = _template_correlations(hist)
+    order = np.argsort(-correlations, kind="stable")
+    return tuple(
+        KeyCandidate(
+            tonic_pc=_KEY_TEMPLATES[int(index)][0],
+            mode=_KEY_TEMPLATES[int(index)][1],
+            correlation=float(correlations[int(index)]),
+        )
+        for index in order
+    )
+
+
+def _template_correlations(hist: np.ndarray) -> np.ndarray:
+    """24 Pearson correlations in template order; zeros if hist is flat."""
+    centred = hist - float(np.mean(hist))
+    hist_norm = float(np.sqrt(np.dot(centred, centred)))
+    correlations = np.zeros(24, dtype=np.float64)
+    if hist_norm == 0.0:
+        return correlations
+    for index, template in enumerate(_KEY_TEMPLATE_CENTRED):
+        denom = hist_norm * float(np.sqrt(np.dot(template, template)))
+        correlations[index] = float(np.dot(centred, template) / denom)
+    return np.clip(correlations, -1.0, 1.0)
+
+
+def pc_histogram(analysis: CoarseAnalysis) -> np.ndarray:
+    """Duration-weighted whole-track PC histogram from aggregated chroma.
+
+    Each aggregated window contributes its (mean) chroma row times the
+    window duration; silent windows contribute a zero row. Computed on
+    the UNMAPPED A1 chroma -- tuning correction is applied downstream
+    (A5), never here.
+    """
+    aggregated = analysis.aggregated
+    if aggregated.chroma.shape[0] == 0:
+        return np.zeros(12, dtype=np.float64)
+    return np.sum(aggregated.chroma, axis=0, dtype=np.float64) * float(aggregated.window_s)
+
+
+def estimate_tonic(analysis: CoarseAnalysis) -> TonicEstimate:
+    """Whole-track tonic/mode via KS correlation of the PC histogram."""
+    histogram = pc_histogram(analysis)
+    centred = histogram - float(np.mean(histogram))
+    if float(np.dot(centred, centred)) == 0.0:
+        return TonicEstimate(
+            tonic_pc=None,
+            mode=None,
+            top2=(),
+            margin=0.0,
+            pc_histogram=histogram,
+            correlations=np.zeros(24, dtype=np.float64),
+        )
+    correlations = _template_correlations(histogram)
+    order = np.argsort(-correlations, kind="stable")
+    top2 = tuple(
+        KeyCandidate(
+            tonic_pc=_KEY_TEMPLATES[int(index)][0],
+            mode=_KEY_TEMPLATES[int(index)][1],
+            correlation=float(correlations[int(index)]),
+        )
+        for index in order[:2]
+    )
+    return TonicEstimate(
+        tonic_pc=top2[0].tonic_pc,
+        mode=top2[0].mode,
+        top2=top2,
+        margin=float(top2[0].correlation - top2[1].correlation),
+        pc_histogram=histogram,
+        correlations=correlations,
+    )
+
+
+def estimate_tuning_cents(
+    analysis: CoarseAnalysis,
+    *,
+    top_n: int = TUNING_TOP_N,
+    fmin_hz: float = TUNING_FMIN_HZ,
+    fmax_hz: float = TUNING_FMAX_HZ,
+    max_flatness: float = TUNING_MAX_FLATNESS,
+    min_rel_magnitude: float = TUNING_MIN_REL_MAGNITUDE,
+) -> float | None:
+    """Median signed cents offset of strong peaks from the semitone grid.
+
+    Per frame with ``flatness < max_flatness``: the top-``top_n`` peaks
+    in ``[fmin_hz, fmax_hz]`` whose magnitude is at least
+    ``min_rel_magnitude`` x the frame's strongest peak. Each peak's
+    signed distance to its nearest semitone, in cents. ``None`` when
+    no peak qualifies (silence / empty input).
+    """
+    if top_n < 1:
+        raise ValueError(f"top_n must be >= 1, got {top_n}")
+    if not fmin_hz < fmax_hz:
+        raise ValueError(f"need fmin_hz < fmax_hz, got {fmin_hz} !< {fmax_hz}")
+    if not 0.0 < min_rel_magnitude <= 1.0:
+        raise ValueError(f"min_rel_magnitude must be in (0, 1], got {min_rel_magnitude}")
+    cents: list[float] = []
+    for frame_index in range(int(analysis.magnitude.shape[1])):
+        if float(analysis.flatness[frame_index]) >= max_flatness:
+            continue
+        peaks = frame_spectral_peaks(
+            analysis.magnitude[:, frame_index],
+            analysis.freqs,
+            top_n=top_n,
+            fmin_hz=fmin_hz,
+            fmax_hz=fmax_hz,
+        )
+        if not peaks:
+            continue
+        floor = min_rel_magnitude * peaks[0].magnitude
+        for peak in peaks:
+            if peak.magnitude < floor or peak.freq_hz <= 0.0:
+                continue
+            midi_float = 69.0 + 12.0 * math.log2(peak.freq_hz / 440.0)
+            cents.append(float((midi_float - round(midi_float)) * 100.0))
+    if not cents:
+        return None
+    return float(np.median(np.asarray(cents, dtype=np.float64)))
+
+
+def analyze_tonic_tuning(analysis: CoarseAnalysis) -> WholeTrackKeyAnalysis:
+    """A3 bundle: whole-track tonic estimate + global tuning offset."""
+    return WholeTrackKeyAnalysis(
+        tonic=estimate_tonic(analysis),
+        tuning_cents=estimate_tuning_cents(analysis),
+    )
+
+
+def key_disagreement(first: TonicEstimate, second: TonicEstimate) -> bool:
+    """True when both estimates are defined and differ in tonic PC or mode.
+
+    Flag only: segment-local stats overriding the whole-track tonic
+    need strong evidence, and that policy (thresholds included) is
+    owned by A5 -- this helper merely records that they disagree.
+    """
+    if first.tonic_pc is None or second.tonic_pc is None:
+        return False
+    return first.tonic_pc != second.tonic_pc or first.mode != second.mode
