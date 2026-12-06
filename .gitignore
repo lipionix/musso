@@ -12,6 +12,7 @@ dist/
 .tasks/
 
 # No audio or weights in git (pinned model exception below)
+*.f32le
 *.wav
 *.flac
 *.mp3
