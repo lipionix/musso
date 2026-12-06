@@ -174,10 +174,10 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
     `gain_db = trim_db + common_db`,
     `fits` flag, status/reason (C-07). Freshness: hash mismatch → automatic
     replan/re-analysis with stderr warning; no silent stale render.
-14. **Performance gates (testable form).** Hardware floor recorded for this
-    machine: `Intel(R) Core(TM) i5-9600KF CPU @ 3.70GHz`, 6 cores,
-    15912 MiB RAM. *Warm* = in-process stage timings excluding
-    imports/JIT; *cold* = fresh `musso` process wall time. Gates on
+14. **Performance gates (testable form).** Reference floor (hardware
+    class, not a specific machine): ≥6 cores, ≥16 GiB RAM. *Warm* =
+    in-process stage timings excluding imports/JIT; *cold* = fresh
+    `musso` process wall time. Gates on
     ≥floor hardware (starter thresholds, `calibration: V4`): warm ≤10 s
     per 5-min track, cold ≤20 s, 10-min track <60 s. Below-floor machines
     record numbers without gating. Process pool 2–4 workers;
@@ -337,11 +337,11 @@ classified. Owners use task IDs from GitHub issues.
 | C-07 | skipped / failed semantics | `skipped` = refused pre-analysis (too short/silence/corrupt); `failed` = analysis/render error after acceptance; both warn + manifest reason. Master needs ≥2 fitted; `<2 usable` → batch exit 1 (loops still delivered) | Undefined (07 §2); bare "skip+warn" (04 H) — superseded | resolved |
 | C-08 | Seed derivation | `splitmix64(NS, pcm_hash)` content-only; set-independent | Set-derived shared seed (04 manifest) and file-byte hash identity — superseded (08 H3) | `NS` starter `TBD:P0.8` |
 | C-09 | Collection key strategy | Camelot-neighbour walk vs current tail (same / relative / ±1 fifth); shift ≤±3 st typical | Global locked signature + session lock (04 A, 04 FUTURE §5) — superseded (08 H2). Revert trigger: neighbour-key joins blind-detected >30 % vs same-key <30 % → signature returns via C1 amendment | resolved; trigger owned by V3 |
-| C-10 | Hardware floor | i5-9600KF, 6 cores, 15912 MiB; warm = in-process excl. imports/JIT; cold = fresh-process wall | Unnamed floor (07 §2) — now recorded | resolved; gates V4 |
+| C-10 | Hardware floor | Reference class: ≥6 cores, ≥16 GiB RAM; warm = in-process excl. imports/JIT; cold = fresh-process wall | Unnamed floor (07 §2) — now defined as a class | resolved; gates V4 |
 | C-11 | Refuse duration | Refuse <6 s; <32 s input = whole-file segment | <20 s (03) vs <15–20 s (03 ladder) — superseded (08 M2) | resolved |
 | C-12 | Anchor definition | First expanded input in argv order (dirs alpha-sorted inline) | "First input" vs alpha-sort ambiguity (07 §2) — resolved | resolved |
 | C-13 | Ordering cost | Starter: `3·keydist + 1.5·|Δdensity|/3 + 0.5·|Δbrightness|`; ΔLUFS excluded at plan time (not yet measured); keydist = Camelot wheel steps (same 0, neighbour/relative 1) | 04 G weights incl. plan-time LUFS and boundary-root terms — superseded starter (05 #12: weights were invented) | starter `TBD:P0.8`; calibration V2 |
-| C-14 | Perf gates | Warm ≤10 s / cold ≤20 s per 5-min; 10-min <60 s; median-of-3, machine named | Ungated thresholds without floor/definition (07 §2) — superseded | starter; calibration V4 |
+| C-14 | Perf gates | Warm ≤10 s / cold ≤20 s per 5-min; 10-min <60 s; median-of-3, hardware class named | Ungated thresholds without floor/definition (07 §2) — superseded | starter; calibration V4 |
 | C-15 | Transcode invariance wording | PCM-hash identity: retag/re-encode of same decode → same identity/seed; cross-codec transcodes may differ — stated honestly, cache masks per machine | "Byte-identical" without ISA/identity caveats (03) — superseded wording (08 H3/LOW) | resolved |
 | C-16 | Signature lock timing | No global lock in either mode: batch = walk at plan; live = walk vs current tail at enqueue | Plan-vote (batch) vs first-track (live) lock (07 §2) — superseded by C-09 | resolved |
 | C-17 | Analysis library | **Historical/superseded:** hand-rolled numpy/scipy DSP is the runtime; a dev-parity oracle venv (librosa 1.0.1) may check parity in spikes only (corr ≥0.95 trigger, 06 #2/H5) | "analysis.py (ONLY librosa import)" (03) — superseded (06 #2, 08 H5) | resolved |
