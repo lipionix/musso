@@ -38,6 +38,9 @@ DESIGN appendix together):
     segments.unit_bars  A4 (#18)        analysis
     segments.tempo_confidence A4 (#18)  analysis
     segments.tempo_alternates_bpm A4 (#18) analysis
+    segments.melody_confidence T2.6 (#28) transcription
+    segments.contour_f0_hz T2.6 (#28)   transcription
+    segments.contour_voiced T2.6 (#28)  transcription
     chosen              R1 (#42)        core
 
 ``stage_versions`` itself is the registered field; its subkeys are
@@ -74,6 +77,22 @@ fallback is 100 bpm / 4 bars / low confidence), ``tempo_confidence``
 is in ``[0, 1]`` and ``tempo_alternates_bpm`` lists octave-alternate
 tempi. All ``None`` / ``[]`` when not yet computed (old files without
 the keys load as ``None`` / ``[]``).
+``segments.melody_confidence`` / ``segments.contour_f0_hz`` /
+``segments.contour_voiced`` (registered by T2.6/#28, transcription
+stage): per-segment melody confidence in [0, 1]
+(:func:`musso.transcription.melody_confidence`) and the persisted BP
+contour head (:func:`musso.transcription.contour_to_sidecar`) — f0
+per frame rounded to 1 decimal Hz plus a voiced flag per frame
+(~86 fps x 32 s ~ 2.8k values per list). The stage key is
+``transcription``, not ``segment_stats``: both fields are direct
+products of the BP transcription stage (T2.6 consumes
+``Transcription`` output), so bumping ``transcription`` invalidates
+exactly them; ``segment_stats`` is A5/#19's stage, which derives
+statistics FROM the posteriorgram later and does not own the raw
+contour or its confidence. ``melody_confidence`` is ``None``, and
+the contour pair ``None``, when T2.6 has not run (old files without
+the keys load as ``None``); the contour pair is both-or-neither
+with equal lengths.
 
 Segments are append-only records keyed, with the sidecar-level
 ``pcm_hash``, by ``(pcm_hash, start_s, end_s, source)``: a future GUI's
@@ -155,6 +174,9 @@ _SEGMENT_FIELDS = frozenset(
         "unit_bars",
         "tempo_confidence",
         "tempo_alternates_bpm",
+        "melody_confidence",
+        "contour_f0_hz",
+        "contour_voiced",
     }
 )
 
@@ -182,6 +204,9 @@ FIELD_REGISTRY: dict[str, tuple[str, str]] = {
     "segments.unit_bars": ("A4 (#18)", "analysis"),
     "segments.tempo_confidence": ("A4 (#18)", "analysis"),
     "segments.tempo_alternates_bpm": ("A4 (#18)", "analysis"),
+    "segments.melody_confidence": ("T2.6 (#28)", "transcription"),
+    "segments.contour_f0_hz": ("T2.6 (#28)", "transcription"),
+    "segments.contour_voiced": ("T2.6 (#28)", "transcription"),
     "chosen": ("R1 (#42)", "core"),
 }
 
@@ -263,6 +288,38 @@ def _check_json_value(value: object, path: str) -> None:
     raise _fail(path, f"unsupported JSON value type {type(value).__name__}")
 
 
+def _validate_segment_contour(
+    f0_obj: object, voiced_obj: object, base: str
+) -> tuple[list[float], list[bool]]:
+    """Validate a T2.6 contour pair; return clean list copies."""
+    if not isinstance(f0_obj, (list, tuple)):
+        raise _fail(f"{base}.contour_f0_hz", f"expected list, got {type(f0_obj).__name__}")
+    if not isinstance(voiced_obj, (list, tuple)):
+        raise _fail(f"{base}.contour_voiced", f"expected list, got {type(voiced_obj).__name__}")
+    f0_items = cast("tuple[object, ...] | list[object]", f0_obj)
+    voiced_items = cast("tuple[object, ...] | list[object]", voiced_obj)
+    if len(f0_items) != len(voiced_items):
+        raise _fail(
+            base,
+            f"contour_f0_hz/contour_voiced length mismatch: {len(f0_items)} != {len(voiced_items)}",
+        )
+    f0_hz: list[float] = []
+    for index, value in enumerate(f0_items):
+        number = _check_number(value, f"{base}.contour_f0_hz[{index}]")
+        if number < 0.0:
+            raise _fail(f"{base}.contour_f0_hz[{index}]", "negative contour f0")
+        f0_hz.append(number)
+    voiced: list[bool] = []
+    for index, value in enumerate(voiced_items):
+        if not isinstance(value, bool):
+            raise _fail(
+                f"{base}.contour_voiced[{index}]",
+                f"expected bool, got {type(value).__name__}",
+            )
+        voiced.append(value)
+    return (f0_hz, voiced)
+
+
 def _default_stage_versions() -> dict[str, str]:
     return {key: "0" for key in STAGE_VERSION_KEYS}
 
@@ -292,6 +349,11 @@ class Segment:
     unit_bars: int | None = None
     tempo_confidence: float | None = None
     tempo_alternates_bpm: list[float] = field(default_factory=_empty_tempos)
+    # T2.6 (#28) BP-transcription products; None until computed. The
+    # contour pair is both-or-neither (see module docstring).
+    melody_confidence: float | None = None
+    contour_f0_hz: list[float] | None = None
+    contour_voiced: list[bool] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -306,6 +368,11 @@ class Segment:
             "unit_bars": self.unit_bars,
             "tempo_confidence": self.tempo_confidence,
             "tempo_alternates_bpm": list(self.tempo_alternates_bpm),
+            "melody_confidence": self.melody_confidence,
+            "contour_f0_hz": (list(self.contour_f0_hz) if self.contour_f0_hz is not None else None),
+            "contour_voiced": (
+                list(self.contour_voiced) if self.contour_voiced is not None else None
+            ),
         }
 
 
@@ -626,6 +693,24 @@ class Sidecar:
                 alt_path = f"{base}.tempo_alternates_bpm[{alt_index}]"
                 if _check_number(alt_value, alt_path) <= 0.0:
                     raise _fail(alt_path, "alternate tempo must be positive")
+            if segment_obj.melody_confidence is not None:
+                melody_confidence = _check_number(
+                    segment_obj.melody_confidence, f"{base}.melody_confidence"
+                )
+                if not 0.0 <= melody_confidence <= 1.0:
+                    raise _fail(
+                        f"{base}.melody_confidence",
+                        "melody_confidence outside [0, 1]",
+                    )
+            contour_f0_obj: object = cast(object, segment_obj.contour_f0_hz)
+            contour_voiced_obj: object = cast(object, segment_obj.contour_voiced)
+            if (contour_f0_obj is None) != (contour_voiced_obj is None):
+                raise _fail(
+                    base,
+                    "contour_f0_hz and contour_voiced must be both set or both None",
+                )
+            if contour_f0_obj is not None and contour_voiced_obj is not None:
+                _validate_segment_contour(contour_f0_obj, contour_voiced_obj, base)
 
         chosen: object = cast(object, self.chosen)
         if not isinstance(chosen, dict):
@@ -799,6 +884,30 @@ class Sidecar:
                 if checked_alt <= 0.0:
                     raise _fail(alt_path, "alternate tempo must be positive")
                 alternates_value.append(checked_alt)
+            melody_confidence_raw: object = seg_map.get("melody_confidence")
+            melody_confidence_value: float | None = None
+            if melody_confidence_raw is not None:
+                melody_confidence_value = _check_number(
+                    melody_confidence_raw, f"{base}.melody_confidence"
+                )
+                if not 0.0 <= melody_confidence_value <= 1.0:
+                    raise _fail(
+                        f"{base}.melody_confidence",
+                        "melody_confidence outside [0, 1]",
+                    )
+            contour_f0_raw: object = seg_map.get("contour_f0_hz")
+            contour_voiced_raw: object = seg_map.get("contour_voiced")
+            contour_f0_value: list[float] | None = None
+            contour_voiced_value: list[bool] | None = None
+            if (contour_f0_raw is None) != (contour_voiced_raw is None):
+                raise _fail(
+                    base,
+                    "contour_f0_hz and contour_voiced must be both present/null or both present",
+                )
+            if contour_f0_raw is not None and contour_voiced_raw is not None:
+                contour_f0_value, contour_voiced_value = _validate_segment_contour(
+                    contour_f0_raw, contour_voiced_raw, base
+                )
             segments.append(
                 Segment(
                     start_s=_check_number(seg_map["start_s"], f"{base}.start_s"),
@@ -812,6 +921,9 @@ class Sidecar:
                     unit_bars=unit_value,
                     tempo_confidence=confidence_value,
                     tempo_alternates_bpm=alternates_value,
+                    melody_confidence=melody_confidence_value,
+                    contour_f0_hz=contour_f0_value,
+                    contour_voiced=contour_voiced_value,
                 )
             )
 
