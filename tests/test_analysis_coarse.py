@@ -166,7 +166,6 @@ def test_silence_frames_are_finite_and_zero() -> None:
 @pytest.mark.parametrize("samples", [0, 1, 100, 4095])
 def test_very_short_inputs_return_empty_frames(samples: int) -> None:
     result = analyze_coarse(np.zeros(samples, dtype=np.float32))
-    assert result.spectrum.shape == (2049, 0)
     assert result.magnitude.shape == (2049, 0)
     assert result.chroma.shape == (0, 12)
     assert result.log_energy.shape == (0,)

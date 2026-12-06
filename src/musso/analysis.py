@@ -2,7 +2,10 @@
 
 Pure array-in/dataclass-out DSP: one STFT pass feeds every feature, so
 later stages (A2 candidates, A3 tuning peaks, A4 onset envelope) reuse
-the retained spectrum/magnitude instead of recomputing an STFT.
+the retained magnitude instead of recomputing an STFT. The complex
+spectrum is consumed once to derive magnitude/chroma/etc. and then
+dropped (phase is unused downstream; retaining it would double the
+~80 MB/track footprint at 5 min).
 No mutable module state -> safe to call from worker threads/processes.
 
 Frozen recipe (DESIGN appendix A1-A3): ``scipy.signal.stft`` with
@@ -22,7 +25,7 @@ Consumers: A2 works on ``aggregated.chroma`` and averages
 ``aggregated.centroid_hz`` over candidate windows (stored as sidecar
 ``segments.centroid_hz``); A3 reads per-frame peaks via
 :func:`spectral_peaks` plus ``flatness``; A4 reads
-``log_magnitude`` (or ``spectrum``/``magnitude``) for onset diffs.
+``log_magnitude`` for onset diffs.
 """
 
 import logging
@@ -88,8 +91,7 @@ class CoarseAnalysis:
 
     freqs: np.ndarray  # (n_freqs,) Hz, from the STFT call
     times: np.ndarray  # (n_frames,) STFT frame centre times (s)
-    spectrum: np.ndarray  # complex STFT S, shape (n_freqs, n_frames)
-    magnitude: np.ndarray  # |S|, same shape
+    magnitude: np.ndarray  # |S| of the single STFT pass, (n_freqs, n_frames)
     chroma: np.ndarray  # (n_frames, 12) per-frame, L2-normalised, unmapped
     log_energy: np.ndarray  # (n_frames,) ln(sum |S|^2 + eps)
     flatness: np.ndarray  # (n_frames,) geometric/arithmetic mean power, 50-8000 Hz
@@ -250,12 +252,10 @@ def analyze_coarse(pcm: np.ndarray, *, sample_rate: int = SAMPLE_RATE) -> Coarse
 
     freqs = np.fft.rfftfreq(NPERSEG, d=1.0 / SAMPLE_RATE)
     if pcm.shape[0] < NPERSEG:
-        empty_spec = np.empty((freqs.shape[0], 0), dtype=np.complex64)
         empty_frames = np.empty(0, dtype=np.float64)
         return CoarseAnalysis(
             freqs=freqs,
             times=empty_frames.copy(),
-            spectrum=empty_spec,
             magnitude=np.empty((freqs.shape[0], 0), dtype=np.float32),
             chroma=np.empty((0, 12), dtype=np.float64),
             log_energy=empty_frames.copy(),
@@ -289,7 +289,6 @@ def analyze_coarse(pcm: np.ndarray, *, sample_rate: int = SAMPLE_RATE) -> Coarse
     return CoarseAnalysis(
         freqs=freqs,
         times=times,
-        spectrum=spectrum,
         magnitude=magnitude,
         chroma=chroma,
         log_energy=log_energy,
