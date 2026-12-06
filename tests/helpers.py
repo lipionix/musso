@@ -98,6 +98,50 @@ def write_melody_wav(
     return _write_wav(path, samples, sample_rate)
 
 
+def _rich_tone(freq_hz: float, seconds: float, sample_rate: int, waveform: str) -> np.ndarray:
+    """Harmonically rich tone (never a pure sine): saw/pulse harmonic stack."""
+    count = int(round(seconds * sample_rate))
+    t = np.arange(count, dtype=np.float64) / sample_rate
+    phase = 2.0 * np.pi * freq_hz * t
+    tone: np.ndarray
+    if waveform == "saw":
+        tone = sum((np.sin(k * phase) / k for k in range(1, 9)), np.zeros(count, dtype=np.float64))
+    elif waveform == "pulse":
+        tone = np.where((t * freq_hz) % 1.0 < 0.25, 1.0, -1.0 / 3.0)
+    else:
+        raise ValueError(f"waveform must be 'saw' or 'pulse', got {waveform!r}")
+    peak = float(np.max(np.abs(tone))) if count else 0.0
+    return tone / peak if peak > 0 else tone
+
+
+def rich_melody_pcm(
+    notes: Sequence[NoteSpec],
+    sample_rate: int = 22050,
+    waveform: str = "saw",
+    amplitude: float = 0.5,
+    total_seconds: float | None = None,
+) -> np.ndarray:
+    """Float32 PCM of a harmonically rich melody from ``(start_s, end_s, midi)`` specs.
+
+    Saw/pulse tones via :func:`_rich_tone` with a 5 ms attack and release
+    ramps so note onsets stay clean for the transcription fixture.
+    """
+    if total_seconds is None:
+        total_seconds = max((end for _, end, _ in notes), default=0.0)
+    samples = np.zeros(int(round(total_seconds * sample_rate)), dtype=np.float64)
+    for start_s, end_s, midi in notes:
+        start = int(round(start_s * sample_rate))
+        tone = _rich_tone(midi_to_freq(midi), end_s - start_s, sample_rate, waveform) * amplitude
+        attack = min(tone.shape[0], int(round(0.005 * sample_rate)))
+        release = min(tone.shape[0], int(round(0.02 * sample_rate)))
+        if attack > 1:
+            tone[:attack] *= np.linspace(0.0, 1.0, attack)
+        if release > 1:
+            tone[-release:] *= np.linspace(1.0, 0.0, release)
+        samples[start : start + tone.shape[0]] += tone[: samples.shape[0] - start]
+    return samples.astype(np.float32)
+
+
 def apply_slow_stage_hook() -> float:
     """Sleep for ``MUSSO_TEST_SLOW_STAGE`` seconds if set, else no-op.
 
