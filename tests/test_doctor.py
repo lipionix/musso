@@ -49,19 +49,37 @@ def test_doctor_happy_path(
     assert "PASS numpy:" in combined
     assert "PASS scipy:" in combined
     assert "PASS onnxruntime:" in combined
+    assert "PASS model:" in combined
+    assert "sha256 2c3c1d144bfa61ad236e92e169c13535c880469a12a047d4e73451f2c059a0ec" in combined
     assert "PASS cache dir:" in combined
     assert "INFO cpu:" in combined
     assert "INFO ram:" in combined
     assert "Traceback" not in combined
 
 
-def test_doctor_model_pending_warns_not_fails(tmp_path: Path) -> None:
+def test_doctor_model_missing_fails(tmp_path: Path) -> None:
     out = io.StringIO()
     missing_model = tmp_path / "no-such-model.onnx"
 
-    run_doctor(model_path=missing_model, cache_dir=tmp_path / "cache", out=out)
+    exit_code = run_doctor(model_path=missing_model, cache_dir=tmp_path / "cache", out=out)
 
     text = out.getvalue()
-    assert "WARN model pending T2.1" in text
-    assert "FAIL model" not in text
+    assert exit_code == 1
+    assert "FAIL model:" in text
+    assert "not found" in text
+    assert "WARN model pending" not in text
+    assert "Traceback" not in text
+
+
+def test_doctor_model_corrupt_fails(tmp_path: Path) -> None:
+    out = io.StringIO()
+    corrupt = tmp_path / "nmp.onnx"
+    corrupt.write_bytes(b"not the vendored model")
+
+    exit_code = run_doctor(model_path=corrupt, cache_dir=tmp_path / "cache", out=out)
+
+    text = out.getvalue()
+    assert exit_code == 1
+    assert "FAIL model:" in text
+    assert "sha256 mismatch" in text
     assert "Traceback" not in text
