@@ -28,6 +28,7 @@ DESIGN appendix together):
     segments.start_s    A2 (#16)        analysis
     segments.end_s      A2 (#16)        analysis
     segments.source     A2 (#16)        analysis
+    segments.centroid_hz A1 (#14)       analysis
     chosen              R1 (#42)        core
 
 ``stage_versions`` itself is the registered field; its subkeys are
@@ -35,6 +36,10 @@ DESIGN appendix together):
 ``transcription``), not separate registry fields. Nested segment fields
 use dotted names (``segments.start_s`` etc.). ``segments.source``:
 user-appended records use the same field with ``source="user"``.
+``segments.centroid_hz`` (registered by A1/#14): per-candidate mean
+spectral centroid in Hz, written by A2 by averaging A1's per-frame
+centroid over the candidate window; ``None`` when not yet computed
+(old files without the key load as ``None``).
 
 Segments are append-only records keyed, with the sidecar-level
 ``pcm_hash``, by ``(pcm_hash, start_s, end_s, source)``: a future GUI's
@@ -90,7 +95,7 @@ STAGE_VERSION_KEYS: tuple[str, ...] = (
 _SIDECAR_FIELDS = frozenset(
     {"schema", "stage_versions", "pcm_hash", "duration_s", "peaks", "segments", "chosen"}
 )
-_SEGMENT_FIELDS = frozenset({"start_s", "end_s", "source"})
+_SEGMENT_FIELDS = frozenset({"start_s", "end_s", "source", "centroid_hz"})
 
 # Single machine-readable source for the field registry (see module
 # docstring table / DESIGN appendix): field -> (owning task, stage_version key).
@@ -106,6 +111,7 @@ FIELD_REGISTRY: dict[str, tuple[str, str]] = {
     "segments.start_s": ("A2 (#16)", "analysis"),
     "segments.end_s": ("A2 (#16)", "analysis"),
     "segments.source": ("A2 (#16)", "analysis"),
+    "segments.centroid_hz": ("A1 (#14)", "analysis"),
     "chosen": ("R1 (#42)", "core"),
 }
 
@@ -181,9 +187,15 @@ class Segment:
     start_s: float
     end_s: float
     source: str = "auto"
+    centroid_hz: float | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {"start_s": self.start_s, "end_s": self.end_s, "source": self.source}
+        return {
+            "start_s": self.start_s,
+            "end_s": self.end_s,
+            "source": self.source,
+            "centroid_hz": self.centroid_hz,
+        }
 
 
 def _empty_peaks() -> list[tuple[float, float]]:
@@ -215,7 +227,13 @@ class Sidecar:
     segments: list[Segment] = field(default_factory=_empty_segments)
     chosen: dict[str, object] = field(default_factory=_empty_chosen)
 
-    def append_segment(self, start_s: float, end_s: float, source: str = "user") -> Segment:
+    def append_segment(
+        self,
+        start_s: float,
+        end_s: float,
+        source: str = "user",
+        centroid_hz: float | None = None,
+    ) -> Segment:
         """Append a segment record; never overwrites existing segments.
 
         The new record's field path (for errors) uses the index it will
@@ -229,7 +247,12 @@ class Sidecar:
         if end < start:
             raise _fail(f"{base}.end_s", "segment end before start")
         source_text = _check_str(source, f"{base}.source")
-        segment = Segment(start_s=start, end_s=end, source=source_text)
+        centroid_value: float | None = None
+        if centroid_hz is not None:
+            centroid_value = _check_number(centroid_hz, f"{base}.centroid_hz")
+            if centroid_value < 0.0:
+                raise _fail(f"{base}.centroid_hz", "negative centroid_hz")
+        segment = Segment(start_s=start, end_s=end, source=source_text, centroid_hz=centroid_value)
         self.segments.append(segment)
         return segment
 
@@ -296,6 +319,10 @@ class Sidecar:
             if end < start:
                 raise _fail(f"{base}.end_s", "segment end before start")
             _check_str(segment_obj.source, f"{base}.source")
+            if segment_obj.centroid_hz is not None:
+                centroid = _check_number(segment_obj.centroid_hz, f"{base}.centroid_hz")
+                if centroid < 0.0:
+                    raise _fail(f"{base}.centroid_hz", "negative centroid_hz")
 
         chosen: object = cast(object, self.chosen)
         if not isinstance(chosen, dict):
@@ -404,11 +431,18 @@ class Sidecar:
             for name in ("start_s", "end_s"):
                 if name not in seg_map:
                     raise _fail(f"{base}.{name}", "missing required field")
+            centroid_raw: object = seg_map.get("centroid_hz")
+            centroid_value: float | None = None
+            if centroid_raw is not None:
+                centroid_value = _check_number(centroid_raw, f"{base}.centroid_hz")
+                if centroid_value < 0.0:
+                    raise _fail(f"{base}.centroid_hz", "negative centroid_hz")
             segments.append(
                 Segment(
                     start_s=_check_number(seg_map["start_s"], f"{base}.start_s"),
                     end_s=_check_number(seg_map["end_s"], f"{base}.end_s"),
                     source=cast(str, seg_map.get("source", "auto")),
+                    centroid_hz=centroid_value,
                 )
             )
 
@@ -465,9 +499,15 @@ def validate(sidecar: Sidecar) -> None:
     sidecar.validate()
 
 
-def append_segment(sidecar: Sidecar, start_s: float, end_s: float, source: str = "user") -> Segment:
+def append_segment(
+    sidecar: Sidecar,
+    start_s: float,
+    end_s: float,
+    source: str = "user",
+    centroid_hz: float | None = None,
+) -> Segment:
     """Append a segment to ``sidecar`` (never overwrites); returns it."""
-    return sidecar.append_segment(start_s, end_s, source=source)
+    return sidecar.append_segment(start_s, end_s, source=source, centroid_hz=centroid_hz)
 
 
 def _reject_constant(token: str) -> object:

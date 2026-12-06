@@ -417,7 +417,7 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | Chroma mapping | sum magnitude over bins mapped MIDI 21–108 → pitch class, per-frame L2-normalised, output UNMAPPED pc bins (tuning applied in A5) — frozen | #14 | V6 |
 | Aggregation | mean over frames → 0.5 s frames; cap ~2400 aggregated frames by growing the aggregation window for very long files, logged — starter cap | #14; DESIGN C-20 (`TBD:A1`) | V2/V6 |
 | Spectral flatness | geometric/arithmetic mean of power over 50–8000 Hz, diagnostic only (not a penalty until calibrated) | #14 | V2/V6 |
-| Spectral centroid | magnitude-weighted mean freq per frame, averaged over candidate window → sidecar `centroid_hz` | #14 | V2/V6 |
+| Spectral centroid | magnitude-weighted mean freq per frame, averaged over candidate window → sidecar `segments.centroid_hz` | #14 | V2/V6 |
 | A1 acceptance gates | argmax pc correct ≥95% of 0.5 s frames; 5-min fixture stage wall-time median-of-3 <2 s (record-only below hardware floor) — test gates | #14 | V2 |
 | A1b parity trigger | corr ≥0.95 chroma vs librosa 1.0.1 → hand-rolled confirmed; <0.95 → fallback-extra task; hand-rolled DSP >~300 lines → re-evaluate — dev-only triggers | #15; DESIGN C-17 | V6 |
 | Tuning estimate | median over strong peaks (top-5 per frame, 100–2000 Hz, frames flatness <0.3) of signed distance to nearest semitone grid → `tuning_cents` — starter | #17 | V2/V6 |
@@ -701,4 +701,5 @@ user-appended segment records use `segments.source` with `source="user"`.
 | segments.start_s | A2 (#16) | analysis |
 | segments.end_s | A2 (#16) | analysis |
 | segments.source | A2 (#16) | analysis |
+| segments.centroid_hz | A1 (#14) | analysis |
 | chosen | R1 (#42) | core |
