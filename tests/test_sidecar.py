@@ -8,10 +8,22 @@ from typing import cast
 import pytest
 from _pytest.monkeypatch import MonkeyPatch
 
-from musso.cache import cache_dir, ensure_cache_dir
+from musso import sidecar as sidecar_module
+from musso.cache import (
+    DecodeIndexEntry,
+    cache_dir,
+    decode_index_path,
+    ensure_cache_dir,
+    find_decode_entry,
+    load_decode_index,
+    save_decode_index,
+    upsert_decode_entry,
+)
 from musso.decode import resolve_cache_dir
 from musso.sidecar import (
+    FIELD_REGISTRY,
     SCHEMA_VERSION,
+    STAGE_VERSION_KEYS,
     Segment,
     Sidecar,
     SidecarValidationError,
@@ -205,3 +217,67 @@ def test_pcm_hash_with_separator_rejected(tmp_path: Path) -> None:
         sidecar_path(tmp_path / "cache", "abc/def")
     with pytest.raises(SidecarValidationError, match="pcm_hash"):
         save(Sidecar(pcm_hash="abc/def", duration_s=1.0), base=tmp_path / "cache")
+
+
+def test_field_registry_covers_schema_fields() -> None:
+    module_vars = vars(sidecar_module)
+    sidecar_fields = cast(frozenset[str], module_vars["_SIDECAR_FIELDS"])
+    segment_fields = cast(frozenset[str], module_vars["_SEGMENT_FIELDS"])
+    derived = set(sidecar_fields) | {f"segments.{name}" for name in segment_fields}
+    assert set(Sidecar(pcm_hash=PCM_HASH).to_dict()) == set(sidecar_fields)
+    assert set(valid_sidecar().segments[0].to_dict()) == set(segment_fields)
+    assert set(FIELD_REGISTRY) == derived
+
+
+def test_field_registry_entries_valid() -> None:
+    for field_name, (owning_task, stage_key) in FIELD_REGISTRY.items():
+        assert owning_task.strip(), field_name
+        assert stage_key in STAGE_VERSION_KEYS, field_name
+
+
+def test_field_registry_matches_design_appendix() -> None:
+    design = (Path(__file__).resolve().parents[1] / "docs" / "DESIGN.md").read_text(
+        encoding="utf-8"
+    )
+    heading = "## Appendix: Sidecar field registry (F4b/#13)"
+    assert heading in design
+    appendix = design.split(heading, 1)[1]
+    for field_name in FIELD_REGISTRY:
+        assert field_name in appendix, field_name
+
+
+def _index_entry(mtime_ns: int = 456, pcm_hash: str = PCM_HASH) -> DecodeIndexEntry:
+    return DecodeIndexEntry(
+        path="/tmp/tone.wav",
+        size=12345,
+        mtime_ns=mtime_ns,
+        pcm_hash=pcm_hash,
+        duration_s=7.0,
+    )
+
+
+def test_decode_index_roundtrip_and_lookup(tmp_path: Path) -> None:
+    cache_base = tmp_path / "cache"
+    entry = _index_entry()
+    entries = upsert_decode_entry([], entry)
+    save_decode_index(cache_base, entries)
+    loaded = load_decode_index(cache_base)
+    assert loaded == entries
+    assert find_decode_entry(loaded, entry["path"], entry["size"], entry["mtime_ns"]) == entry
+    assert find_decode_entry(loaded, entry["path"], entry["size"], entry["mtime_ns"] + 1) is None
+    assert load_decode_index(tmp_path / "missing") == []
+
+
+def test_decode_index_upsert_replaces_same_key() -> None:
+    entries = upsert_decode_entry([], _index_entry())
+    other_hash = hashlib.sha256(b"other").hexdigest()
+    replaced = _index_entry(pcm_hash=other_hash)
+    entries = upsert_decode_entry(entries, replaced)
+    assert entries == [replaced]
+
+
+def test_decode_index_corrupt_loads_empty(tmp_path: Path) -> None:
+    cache_base = tmp_path / "cache"
+    cache_base.mkdir(parents=True)
+    decode_index_path(cache_base).write_text("{not json", encoding="utf-8")
+    assert load_decode_index(cache_base) == []
