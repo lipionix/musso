@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.pyright/
+dist/
+.env*
+
+# Agent working dirs (local only)
+.research/
+.tasks/
+
+# No audio or weights in git (pinned model exception below)
+*.wav
+*.flac
+*.mp3
+*.onnx
+!src/musso/models/nmp.onnx
