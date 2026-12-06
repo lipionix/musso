@@ -756,7 +756,8 @@ def postprocess(
     )
 
 
-# =======================================================# RMVPE dual-source promotion (T2.5, issue #27) — appended section.
+# ==============================================================
+# RMVPE dual-source promotion (T2.5, issue #27) — appended section.
 #
 # Own production rewrite of the P0.5 spike glue
 # (``tools/spikes/p05_rmvpe_spike.py``, #6, kept as spike history); no
@@ -804,7 +805,8 @@ def postprocess(
 #
 # Failure policy mirrors ``transcribe``: model load/inference errors
 # -> ``None`` plus one stderr line; programming errors raise.
-# =======================================================# Weights provenance (verified at fetch time by P0.5/#6 and re-verified
+# ==============================================================
+# Weights provenance (verified at fetch time by P0.5/#6 and re-verified
 # for #27; full record in THIRD_PARTY.md). Never vendored into the repo.
 RMVPE_MODEL_URL = "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/rmvpe.onnx"
 RMVPE_MODEL_SHA256 = "5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd"
