@@ -756,7 +756,8 @@ def postprocess(
     )
 
 
-# ==============================================================# RMVPE dual-source promotion (T2.5, issue #27) — appended section.
+# ==============================================================
+# RMVPE dual-source promotion (T2.5, issue #27) — appended section.
 #
 # Own production rewrite of the P0.5 spike glue
 # (``tools/spikes/p05_rmvpe_spike.py``, #6, kept as spike history); no
