@@ -1,1 +1,494 @@
-"""Minimal sidecar persistence. Foundation stage (issue #1, 02-foundation)."""
+"""Minimal sidecar schema v0 + atomic persistence (F4, issue #12).
+
+The sidecar is the sole schema owner for per-track cached analysis. It
+lives in the XDG cache keyed by PCM hash:
+``<cache_dir>/by-pcm-hash/<pcm_hash>.json`` (see :mod:`musso.cache`).
+
+Schema v0 carries ONLY fields later stages read (DESIGN C-29): ``schema``,
+``stage_versions`` (one key per substage — ``core``, ``analysis``,
+``segment_stats``, ``transcription`` — bumped independently, so a
+transcription bump never invalidates analysis results and vice versa),
+``pcm_hash``, ``duration_s``, decode ``peaks`` inline, ``segments[]`` and
+``chosen`` defaults. Field additions are owned by #13/F4b.
+
+Segments are append-only records keyed, with the sidecar-level
+``pcm_hash``, by ``(pcm_hash, start_s, end_s, source)``: a future GUI's
+user-dragged subsegment APPENDS a new record flagged ``source="user"``
+(via :func:`append_segment`) and never overwrites whole-track results —
+no cache collisions.
+
+No migration framework: a schema mismatch or invalid file is discarded
+and recomputed. :func:`load_or_discard` is the caller-facing trigger —
+it returns ``None`` and warns on stderr. Beside-source sidecars are out
+of scope.
+
+All validation failures raise :class:`SidecarValidationError` (a
+``ValueError``) with field-path messages (``sidecar.peaks[3][1]: ...``).
+NaN/Inf are rejected everywhere: as JSON tokens on load, and as float
+values on validate/dump (``allow_nan=False``).
+"""
+
+import json
+import math
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import cast
+
+from musso.cache import by_pcm_hash_dir, cache_dir
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "STAGE_VERSION_KEYS",
+    "Segment",
+    "Sidecar",
+    "SidecarValidationError",
+    "append_segment",
+    "load",
+    "load_for_hash",
+    "load_or_discard",
+    "save",
+    "sidecar_path",
+    "validate",
+]
+
+SCHEMA_VERSION = 0
+STAGE_VERSION_KEYS: tuple[str, ...] = (
+    "core",
+    "analysis",
+    "segment_stats",
+    "transcription",
+)
+
+_SIDECAR_FIELDS = frozenset(
+    {"schema", "stage_versions", "pcm_hash", "duration_s", "peaks", "segments", "chosen"}
+)
+_SEGMENT_FIELDS = frozenset({"start_s", "end_s", "source"})
+
+
+class SidecarValidationError(ValueError):
+    """Sidecar data failed validation (message carries a field path)."""
+
+
+def _fail(path: str, message: str) -> SidecarValidationError:
+    return SidecarValidationError(f"{path}: {message}")
+
+
+def _check_number(value: object, path: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _fail(path, f"expected a finite number, got {type(value).__name__}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise _fail(path, "non-finite number (NaN/Inf not allowed)")
+    return result
+
+
+def _check_str(value: object, path: str) -> str:
+    if not isinstance(value, str):
+        raise _fail(path, f"expected a string, got {type(value).__name__}")
+    if value == "":
+        raise _fail(path, "expected a non-empty string")
+    return value
+
+
+def _check_hash_name(value: object, path: str) -> str:
+    text = _check_str(value, path)
+    if "/" in text or "\\" in text or ".." in text or "\x00" in text:
+        raise _fail(
+            path,
+            f"invalid pcm_hash {text!r}: must be a bare hash name without path separators",
+        )
+    return text
+
+
+def _check_json_value(value: object, path: str) -> None:
+    if value is None or isinstance(value, (str, bool, int)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise _fail(path, "non-finite number (NaN/Inf not allowed)")
+        return
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(cast("tuple[object, ...] | list[object]", value)):
+            _check_json_value(item, f"{path}[{index}]")
+        return
+    if isinstance(value, dict):
+        for key, item in cast(dict[object, object], value).items():
+            if not isinstance(key, str):
+                raise _fail(path, "object keys must be strings")
+            _check_json_value(item, f"{path}.{key}")
+        return
+    raise _fail(path, f"unsupported JSON value type {type(value).__name__}")
+
+
+def _default_stage_versions() -> dict[str, str]:
+    return {key: "0" for key in STAGE_VERSION_KEYS}
+
+
+@dataclass
+class Segment:
+    """One segment record inside a sidecar.
+
+    Keyed (with the sidecar-level ``pcm_hash``) by
+    ``(pcm_hash, start_s, end_s, source)``. ``source`` is ``"auto"`` for
+    engine-found segments, ``"user"`` for future-GUI user-dragged ones.
+    """
+
+    start_s: float
+    end_s: float
+    source: str = "auto"
+
+    def to_dict(self) -> dict[str, object]:
+        return {"start_s": self.start_s, "end_s": self.end_s, "source": self.source}
+
+
+def _empty_peaks() -> list[tuple[float, float]]:
+    return []
+
+
+def _empty_segments() -> list[Segment]:
+    return []
+
+
+def _empty_chosen() -> dict[str, object]:
+    return {}
+
+
+@dataclass
+class Sidecar:
+    """Schema v0 sidecar record (see module docstring).
+
+    ``chosen`` holds chosen-defaults populated by later stages (DESIGN:
+    rank-1 segment chosen by default); v0 keeps it a plain dict,
+    defaulting to ``{}`` — no nested schema is invented here.
+    """
+
+    schema: int = SCHEMA_VERSION
+    stage_versions: dict[str, str] = field(default_factory=_default_stage_versions)
+    pcm_hash: str = ""
+    duration_s: float = 0.0
+    peaks: list[tuple[float, float]] = field(default_factory=_empty_peaks)
+    segments: list[Segment] = field(default_factory=_empty_segments)
+    chosen: dict[str, object] = field(default_factory=_empty_chosen)
+
+    def append_segment(self, start_s: float, end_s: float, source: str = "user") -> Segment:
+        """Append a segment record; never overwrites existing segments.
+
+        The new record's field path (for errors) uses the index it will
+        occupy. Returns the appended :class:`Segment`.
+        """
+        base = f"sidecar.segments[{len(self.segments)}]"
+        start = _check_number(start_s, f"{base}.start_s")
+        end = _check_number(end_s, f"{base}.end_s")
+        if start < 0.0:
+            raise _fail(f"{base}.start_s", "negative segment start")
+        if end < start:
+            raise _fail(f"{base}.end_s", "segment end before start")
+        source_text = _check_str(source, f"{base}.source")
+        segment = Segment(start_s=start, end_s=end, source=source_text)
+        self.segments.append(segment)
+        return segment
+
+    def validate(self) -> None:
+        """Raise :class:`SidecarValidationError` (field-path message) if invalid.
+
+        Fields are read through ``object`` views so the runtime type
+        guards also hold for values smuggled past the typed constructors.
+        """
+        schema_value: object = cast(object, self.schema)
+        if isinstance(schema_value, bool) or not isinstance(schema_value, int):
+            raise _fail("sidecar.schema", f"expected int, got {type(schema_value).__name__}")
+        if schema_value != SCHEMA_VERSION:
+            raise _fail(
+                "sidecar.schema",
+                f"unsupported schema {schema_value} (expected {SCHEMA_VERSION})",
+            )
+
+        stage_versions: object = cast(object, self.stage_versions)
+        if not isinstance(stage_versions, dict):
+            raise _fail(
+                "sidecar.stage_versions",
+                f"expected object, got {type(stage_versions).__name__}",
+            )
+        versions = cast(dict[object, object], stage_versions)
+        for key in STAGE_VERSION_KEYS:
+            if key not in versions:
+                raise _fail(f"sidecar.stage_versions.{key}", "missing required stage version")
+        for key, value in versions.items():
+            if key not in STAGE_VERSION_KEYS:
+                raise _fail(f"sidecar.stage_versions.{key}", "unknown stage version key")
+            _check_str(value, f"sidecar.stage_versions.{key}")
+
+        _check_hash_name(self.pcm_hash, "sidecar.pcm_hash")
+
+        duration = _check_number(self.duration_s, "sidecar.duration_s")
+        if duration < 0.0:
+            raise _fail("sidecar.duration_s", "negative duration")
+
+        peaks: object = cast(object, self.peaks)
+        if not isinstance(peaks, list):
+            raise _fail("sidecar.peaks", f"expected list, got {type(peaks).__name__}")
+        for index, row in enumerate(cast(list[object], peaks)):
+            row_path = f"sidecar.peaks[{index}]"
+            if not isinstance(row, (list, tuple)):
+                raise _fail(row_path, "expected [min, max] pair")
+            pair = cast("tuple[object, ...] | list[object]", row)
+            if len(pair) != 2:
+                raise _fail(row_path, "expected [min, max] pair")
+            _check_number(pair[0], f"{row_path}[0]")
+            _check_number(pair[1], f"{row_path}[1]")
+
+        segments: object = cast(object, self.segments)
+        if not isinstance(segments, list):
+            raise _fail("sidecar.segments", f"expected list, got {type(segments).__name__}")
+        for index, segment_obj in enumerate(cast(list[object], segments)):
+            base = f"sidecar.segments[{index}]"
+            if not isinstance(segment_obj, Segment):
+                raise _fail(base, f"expected Segment, got {type(segment_obj).__name__}")
+            start = _check_number(segment_obj.start_s, f"{base}.start_s")
+            end = _check_number(segment_obj.end_s, f"{base}.end_s")
+            if start < 0.0:
+                raise _fail(f"{base}.start_s", "negative segment start")
+            if end < start:
+                raise _fail(f"{base}.end_s", "segment end before start")
+            _check_str(segment_obj.source, f"{base}.source")
+
+        chosen: object = cast(object, self.chosen)
+        if not isinstance(chosen, dict):
+            raise _fail("sidecar.chosen", f"expected object, got {type(chosen).__name__}")
+        for key, value in cast(dict[object, object], chosen).items():
+            if not isinstance(key, str):
+                raise _fail("sidecar.chosen", "object keys must be strings")
+            _check_json_value(value, f"sidecar.chosen.{key}")
+
+    def to_dict(self) -> dict[str, object]:
+        """Plain JSON types only (peaks as ``[[min, max], ...]``)."""
+        return {
+            "schema": self.schema,
+            "stage_versions": dict(self.stage_versions),
+            "pcm_hash": self.pcm_hash,
+            "duration_s": self.duration_s,
+            "peaks": [list(row) for row in self.peaks],
+            "segments": [segment.to_dict() for segment in self.segments],
+            "chosen": dict(self.chosen),
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> "Sidecar":
+        """Build + validate from plain JSON types; field-path errors on bad input."""
+        if not isinstance(data, dict):
+            raise _fail("sidecar", f"expected JSON object, got {type(data).__name__}")
+        mapping = cast(dict[object, object], data)
+        for key in mapping:
+            if not isinstance(key, str):
+                raise _fail("sidecar", "field names must be strings")
+        fields = cast(dict[str, object], mapping)
+        for key in sorted(fields):
+            if key not in _SIDECAR_FIELDS:
+                raise _fail(f"sidecar.{key}", "unknown field (schema v0)")
+
+        def required(name: str) -> object:
+            if name not in fields:
+                raise _fail(f"sidecar.{name}", "missing required field")
+            return fields[name]
+
+        schema_value = required("schema")
+        if isinstance(schema_value, bool) or not isinstance(schema_value, int):
+            raise _fail("sidecar.schema", f"expected int, got {type(schema_value).__name__}")
+        if schema_value != SCHEMA_VERSION:
+            raise _fail(
+                "sidecar.schema",
+                f"unsupported schema {schema_value} (expected {SCHEMA_VERSION})",
+            )
+
+        versions_value = required("stage_versions")
+        if not isinstance(versions_value, dict):
+            raise _fail(
+                "sidecar.stage_versions",
+                f"expected object, got {type(versions_value).__name__}",
+            )
+        raw_versions = cast(dict[object, object], versions_value)
+        for key in STAGE_VERSION_KEYS:
+            if key not in raw_versions:
+                raise _fail(f"sidecar.stage_versions.{key}", "missing required stage version")
+        stage_versions: dict[str, str] = {}
+        for key, value in raw_versions.items():
+            if key not in STAGE_VERSION_KEYS:
+                raise _fail(f"sidecar.stage_versions.{key}", "unknown stage version key")
+            stage_versions[cast(str, key)] = _check_str(value, f"sidecar.stage_versions.{key}")
+
+        pcm_hash = _check_hash_name(required("pcm_hash"), "sidecar.pcm_hash")
+
+        duration = _check_number(required("duration_s"), "sidecar.duration_s")
+        if duration < 0.0:
+            raise _fail("sidecar.duration_s", "negative duration")
+
+        peaks_value = required("peaks")
+        if not isinstance(peaks_value, list):
+            raise _fail("sidecar.peaks", f"expected list, got {type(peaks_value).__name__}")
+        peaks: list[tuple[float, float]] = []
+        for index, row in enumerate(cast(list[object], peaks_value)):
+            row_path = f"sidecar.peaks[{index}]"
+            if not isinstance(row, (list, tuple)):
+                raise _fail(row_path, "expected [min, max] pair")
+            pair = cast("tuple[object, ...] | list[object]", row)
+            if len(pair) != 2:
+                raise _fail(row_path, "expected [min, max] pair")
+            peaks.append(
+                (
+                    _check_number(pair[0], f"{row_path}[0]"),
+                    _check_number(pair[1], f"{row_path}[1]"),
+                )
+            )
+
+        segments_value = required("segments")
+        if not isinstance(segments_value, list):
+            raise _fail("sidecar.segments", f"expected list, got {type(segments_value).__name__}")
+        segments: list[Segment] = []
+        for index, item in enumerate(cast(list[object], segments_value)):
+            base = f"sidecar.segments[{index}]"
+            if not isinstance(item, dict):
+                raise _fail(base, f"expected object, got {type(item).__name__}")
+            seg_fields = cast(dict[object, object], item)
+            for key in seg_fields:
+                if not isinstance(key, str):
+                    raise _fail(base, "field names must be strings")
+            seg_map = cast(dict[str, object], seg_fields)
+            for key in sorted(seg_map):
+                if key not in _SEGMENT_FIELDS:
+                    raise _fail(f"{base}.{key}", "unknown field (schema v0)")
+            for name in ("start_s", "end_s"):
+                if name not in seg_map:
+                    raise _fail(f"{base}.{name}", "missing required field")
+            segments.append(
+                Segment(
+                    start_s=_check_number(seg_map["start_s"], f"{base}.start_s"),
+                    end_s=_check_number(seg_map["end_s"], f"{base}.end_s"),
+                    source=cast(str, seg_map.get("source", "auto")),
+                )
+            )
+
+        chosen_value = fields.get("chosen", {})
+        if not isinstance(chosen_value, dict):
+            raise _fail("sidecar.chosen", f"expected object, got {type(chosen_value).__name__}")
+        chosen = cast(dict[str, object], dict(cast(dict[object, object], chosen_value)))
+
+        sidecar = cls(
+            schema=SCHEMA_VERSION,
+            stage_versions=stage_versions,
+            pcm_hash=pcm_hash,
+            duration_s=duration,
+            peaks=peaks,
+            segments=segments,
+            chosen=chosen,
+        )
+        sidecar.validate()
+        return sidecar
+
+    def dump(self, path: str | Path) -> Path:
+        """Validate and write JSON atomically (tmp file in same dir + ``os.replace``).
+
+        NaN/Inf values are rejected via ``allow_nan=False`` (wrapped as
+        :class:`SidecarValidationError`). Returns the written path.
+        """
+        self.validate()
+        target = Path(path)
+        try:
+            text = json.dumps(self.to_dict(), indent=2, sort_keys=True, allow_nan=False)
+        except ValueError as exc:
+            raise SidecarValidationError(f"sidecar: not JSON-serializable: {exc}") from exc
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_name(target.name + ".tmp")
+        try:
+            tmp_path.write_text(text + "\n", encoding="utf-8")
+            os.replace(tmp_path, target)
+        except OSError as exc:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise SidecarValidationError(f"sidecar: failed to write {target}: {exc}") from exc
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Sidecar":
+        """Load + validate from ``path`` (see module-level :func:`load`)."""
+        return load(path)
+
+
+def validate(sidecar: Sidecar) -> None:
+    """Module-level form of :meth:`Sidecar.validate`."""
+    sidecar.validate()
+
+
+def append_segment(sidecar: Sidecar, start_s: float, end_s: float, source: str = "user") -> Segment:
+    """Append a segment to ``sidecar`` (never overwrites); returns it."""
+    return sidecar.append_segment(start_s, end_s, source=source)
+
+
+def _reject_constant(token: str) -> object:
+    raise SidecarValidationError(
+        f"sidecar: invalid JSON constant {token!r} (NaN/Infinity tokens not allowed)"
+    )
+
+
+def load(path: str | Path) -> Sidecar:
+    """Read, parse (rejecting NaN/Infinity tokens) and validate a sidecar file.
+
+    Truncated/invalid JSON, unreadable files and validation failures all
+    raise :class:`SidecarValidationError` — raw ``JSONDecodeError`` never
+    escapes.
+    """
+    target = Path(path)
+    try:
+        text = target.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SidecarValidationError(f"sidecar: cannot read {target}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise SidecarValidationError(f"sidecar: {target} is not valid UTF-8: {exc}") from exc
+    try:
+        parsed: object = json.loads(text, parse_constant=_reject_constant)
+    except SidecarValidationError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise SidecarValidationError(f"sidecar: invalid JSON in {target}: {exc}") from exc
+    return Sidecar.from_dict(parsed)
+
+
+def load_or_discard(path: str | Path) -> Sidecar | None:
+    """Load, or discard + warn on stderr and return ``None`` when invalid.
+
+    This is the recompute trigger: schema mismatch / invalid content →
+    caller recomputes the sidecar from scratch (no migration).
+    """
+    try:
+        return load(path)
+    except SidecarValidationError as exc:
+        print(f"warning: discarding sidecar {path}: {exc}", file=sys.stderr)
+        return None
+
+
+def sidecar_path(cache_base: Path | str, pcm_hash: str) -> Path:
+    """``<cache_base>/by-pcm-hash/<pcm_hash>.json``, hash-escape checked."""
+    checked = _check_hash_name(pcm_hash, "pcm_hash")
+    return by_pcm_hash_dir(Path(cache_base)) / f"{checked}.json"
+
+
+def save(sidecar: Sidecar, base: Path | str | None = None) -> Path:
+    """Validate + atomically write under ``by-pcm-hash/``; returns the path.
+
+    ``base`` defaults to :func:`musso.cache.cache_dir`.
+    """
+    resolved = Path(base) if base is not None else cache_dir()
+    path = sidecar_path(resolved, sidecar.pcm_hash)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sidecar.dump(path)
+    return path
+
+
+def load_for_hash(pcm_hash: str, base: Path | str | None = None) -> Sidecar:
+    """Load the sidecar for ``pcm_hash`` from the cache (``base`` defaults
+    to :func:`musso.cache.cache_dir`)."""
+    resolved = Path(base) if base is not None else cache_dir()
+    return load(sidecar_path(resolved, pcm_hash))
