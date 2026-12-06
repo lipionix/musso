@@ -754,3 +754,222 @@ def postprocess(
         transpose_st=transpose_st,
         min_gap_s=min_gap_s,
     )
+
+
+# --- T2.6 (issue #28): melody confidence + contour persistence -----------
+# Everything below is appended by #28; the #24 glue and #25 post-processing
+# above are untouched. Starter values are calibrated by V2/V6 (DESIGN T2.x).
+
+CONTOUR_VOICED_THRESHOLD = FRAME_THRESHOLD  # 0.3; rationale in contour_to_sidecar
+
+
+def _check_notes_for_confidence(notes: tuple[NoteEvent, ...]) -> None:
+    import math
+
+    for note in notes:
+        if (
+            not math.isfinite(note.start)
+            or not math.isfinite(note.duration)
+            or not math.isfinite(note.confidence)
+            or note.duration < 0.0
+            or note.confidence < 0.0
+        ):
+            raise ValueError(
+                f"melody_confidence expects finite start/duration/confidence "
+                f"with duration/confidence >= 0: {note!r}"
+            )
+
+
+def _union_clipped_duration(notes: tuple[NoteEvent, ...], segment_duration_s: float) -> float:
+    """Total time covered by ``notes`` (union, clipped to the segment)."""
+    intervals: list[tuple[float, float]] = []
+    for note in notes:
+        start = min(max(note.start, 0.0), segment_duration_s)
+        end = min(max(note.end, 0.0), segment_duration_s)
+        if end > start:
+            intervals.append((start, end))
+    intervals.sort()
+    total = 0.0
+    current_start: float | None = None
+    current_end = 0.0
+    for start, end in intervals:
+        if current_start is None:
+            current_start, current_end = start, end
+        elif start <= current_end:
+            current_end = max(current_end, end)
+        else:
+            total += current_end - current_start
+            current_start, current_end = start, end
+    if current_start is not None:
+        total += current_end - current_start
+    return total
+
+
+def melody_confidence(source: Transcription | ProcessedLine, segment_duration_s: float) -> float:
+    """Melody confidence in [0, 1] per segment (T2.6, issue #28).
+
+    Starter formula (DESIGN T2.x, melody confidence row), recorded here
+    as the owning task requires — thresholds for the A6 grid are NOT
+    pinned here (they are #22's, ``TBD:P0.8/V2``), and the formula has
+    no tunable constants beyond the definitional clamps below::
+
+        melody_confidence = duration-weighted mean note confidence
+                            x line-coverage
+                            x dominant-line share
+
+    - duration-weighted mean note confidence:
+      ``sum(conf * dur) / sum(dur)`` over the dominant-line notes.
+    - line-coverage: union time covered by the dominant-line notes
+      (intervals clipped to ``[0, segment_duration_s]``, overlaps
+      counted once) divided by ``segment_duration_s``.
+    - dominant-line share: ``sum(dur of dominant notes) /
+      sum(dur of all notes)``. For a :class:`ProcessedLine` input
+      the notes already ARE the dominant line (selected by
+      :func:`postprocess`, #25), so the share is 1.0 by
+      construction; pass a raw :class:`Transcription` to penalise
+      competing harmony/bass/noise note time. The dominant line
+      for a ``Transcription`` is the same DP :func:`postprocess`
+      uses (:func:`_dominant_line`).
+
+    Empty or zero-duration notes score 0.0. The result is clamped
+    to [0, 1] (BP confidences are frame means already in [0, 1];
+    the clamp only guards out-of-range synthetic confidences).
+
+    Raises ``TypeError`` for other input types and ``ValueError``
+    on a non-positive/non-finite ``segment_duration_s`` or on
+    non-finite/negative-duration/negative-confidence notes.
+    Calibration: starter, V2 tightens / V6 freezes.
+    """
+    import math
+    from typing import cast
+
+    if not math.isfinite(segment_duration_s) or segment_duration_s <= 0.0:
+        raise ValueError(f"segment_duration_s must be positive and finite: {segment_duration_s!r}")
+    source_obj = cast(object, source)  # object view: runtime guard for untyped callers
+    if isinstance(source_obj, Transcription):
+        all_notes = source_obj.notes
+        _check_notes_for_confidence(all_notes)
+        dominant = _dominant_line(tuple(sorted(all_notes, key=lambda n: (n.start, n.midi))))
+    elif isinstance(source_obj, ProcessedLine):
+        all_notes = source_obj.notes
+        _check_notes_for_confidence(all_notes)
+        dominant = all_notes
+    else:
+        raise TypeError(
+            f"melody_confidence expects Transcription or ProcessedLine, got {type(source).__name__}"
+        )
+    if not dominant:
+        return 0.0
+    dominant_duration = sum(note.duration for note in dominant)
+    if dominant_duration <= 0.0:
+        return 0.0
+    weighted_mean_confidence = (
+        sum(note.confidence * note.duration for note in dominant) / dominant_duration
+    )
+    coverage = _union_clipped_duration(dominant, segment_duration_s) / segment_duration_s
+    all_duration = sum(note.duration for note in all_notes)
+    dominant_share = dominant_duration / all_duration if all_duration > 0.0 else 0.0
+    result = weighted_mean_confidence * coverage * dominant_share
+    return min(1.0, max(0.0, result))
+
+
+def _round_1dp_hz(value: float) -> float:
+    """Round positive Hz to 1 decimal, JS-style half-up (DESIGN Synth)."""
+    import math
+
+    return math.floor(value * 10.0 + 0.5) / 10.0
+
+
+def contour_to_sidecar(transcription: Transcription) -> dict[str, object]:
+    """Persist a transcription's BP contour head as sidecar-ready lists.
+
+    Returns ``{"f0_hz": [...], "voiced": [...]}`` — plain JSON types
+    sized ``frames`` (~86 fps x 32 s ~ 2.8k values per segment,
+    acceptable JSON; DESIGN T2.x contour persistence row):
+
+    - ``f0_hz``: ``transcription.contour_f0`` per frame (the raw
+      argmax contour-bin frequency, unvoiced frames included),
+      rounded to 1 decimal Hz (JS-style half-up).
+    - ``voiced``: per frame, ``posteriorgram`` frame max >=
+      ``CONTOUR_VOICED_THRESHOLD``.
+
+    Voicing rationale (starter, calibration V2/V6): posteriorgram
+    bins are model probabilities in [0, 1], and ``FRAME_THRESHOLD``
+    (0.3, wheel ``inference.py:418``) is the probability the wheel
+    itself treats as "this frame carries pitch" when sustaining
+    notes. Borrowing that scale point for the contour head avoids
+    inventing a new magic number; it is a starter, not frozen,
+    because the contour head (3 bins/semitone) is not the note
+    head the wheel threshold was written for — V2 calibrates it
+    against the synthetic benchmark.
+
+    Raises ``ValueError`` on mismatched/non-finite/negative inputs.
+    """
+    posteriorgram = transcription.posteriorgram
+    contour_f0 = transcription.contour_f0
+    if posteriorgram.ndim != 2 or posteriorgram.shape[1] != N_FREQ_BINS_CONTOURS:
+        raise ValueError(
+            f"contour_to_sidecar expects posteriorgram (frames, {N_FREQ_BINS_CONTOURS}), "
+            f"got shape {posteriorgram.shape}"
+        )
+    if contour_f0.ndim != 1 or contour_f0.shape[0] != posteriorgram.shape[0]:
+        raise ValueError(
+            f"contour_to_sidecar expects contour_f0 (frames,) matching posteriorgram "
+            f"frames {posteriorgram.shape[0]}, got shape {contour_f0.shape}"
+        )
+    if posteriorgram.shape[0] == 0:
+        return {"f0_hz": [], "voiced": []}
+    if not np.isfinite(posteriorgram).all() or not np.isfinite(contour_f0).all():
+        raise ValueError("contour_to_sidecar expects finite posteriorgram/contour_f0")
+    if bool((contour_f0 < 0).any()):
+        raise ValueError("contour_to_sidecar expects contour_f0 >= 0")
+    frame_maxima = posteriorgram.max(axis=1)
+    voiced: list[bool] = [bool(value >= CONTOUR_VOICED_THRESHOLD) for value in frame_maxima]
+    f0_hz: list[float] = [_round_1dp_hz(float(value)) for value in contour_f0]
+    return {"f0_hz": f0_hz, "voiced": voiced}
+
+
+def contour_from_sidecar(
+    data: dict[str, object],
+) -> tuple[tuple[float, ...], tuple[bool, ...]]:
+    """Validate + unpack a fragment produced by :func:`contour_to_sidecar`.
+
+    Strict inverse: exactly the ``f0_hz``/``voiced`` keys, equal
+    lengths, finite non-negative f0 values (ints accepted, bools
+    rejected) and bool voiced flags. Returns immutable tuples so
+    callers cannot mutate the persisted lists by accident. This is
+    the read path R3's contour fallback (#45/A6) consumes — the
+    persisted pair alone is sufficient to derive contour notes.
+    """
+    import math
+    from typing import cast
+
+    if set(data) != {"f0_hz", "voiced"}:
+        raise ValueError(
+            f"contour sidecar fragment must have exactly 'f0_hz' and 'voiced' keys, "
+            f"got {sorted(data)!r}"
+        )
+    raw_f0 = data["f0_hz"]
+    raw_voiced = data["voiced"]
+    if not isinstance(raw_f0, (list, tuple)) or not isinstance(raw_voiced, (list, tuple)):
+        raise ValueError("contour sidecar f0_hz/voiced must be lists")
+    f0_items = cast("list[object] | tuple[object, ...]", raw_f0)
+    voiced_items = cast("list[object] | tuple[object, ...]", raw_voiced)
+    if len(f0_items) != len(voiced_items):
+        raise ValueError(
+            f"contour sidecar f0_hz/voiced length mismatch: {len(f0_items)} != {len(voiced_items)}"
+        )
+    f0_hz: list[float] = []
+    for value in f0_items:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"contour f0_hz expects numbers, got {type(value).__name__}")
+        number = float(value)
+        if not math.isfinite(number) or number < 0.0:
+            raise ValueError(f"contour f0_hz expects finite values >= 0, got {number!r}")
+        f0_hz.append(number)
+    voiced: list[bool] = []
+    for value in voiced_items:
+        if not isinstance(value, bool):
+            raise ValueError(f"contour voiced expects bools, got {type(value).__name__}")
+        voiced.append(value)
+    return (tuple(f0_hz), tuple(voiced))
