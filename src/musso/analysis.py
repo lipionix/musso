@@ -2087,3 +2087,317 @@ def store_segment_stats(sidecar: "Sidecar", segment: "Segment", stats: SegmentSt
     )
     segment.slot_weights = [float(value) for value in stats.slot_weights]
     segment.slot_energy = [float(value) for value in stats.slot_energy]
+
+
+# --- A6: 2-D confidence grid (issue #22) ------------------------------------
+# Appended after A5; A1-A5 above are unchanged. A6 consumes ONLY raw
+# scores already produced upstream -- T2.6 melody confidence + BP
+# contour voiced flags, A3 tonic margin, A5 bass-root hints (+ A3/A5
+# key disagreement), A2 edge, A3 tuning, A4 tempo confidence -- and
+# maps them onto melody_source x harmony_source -> rung. There is NO
+# speech gate and no IOI/rate input anywhere below: classifiers see
+# scores, not note timings, so a fast rap-like line with clear PCs is
+# judged by its melody confidence/contour coverage alone (DESIGN
+# C-28). The 9-cell mapping and filename suffixes are FROZEN (DESIGN
+# A5/A6 appendix); only thresholds may be re-tuned, by calibration.
+
+if TYPE_CHECKING:  # noqa: E402
+    from musso.sidecar import Segment, Sidecar  # noqa: E402
+
+__all__ += [
+    "GRID_BASS_AGREEMENT_DETECTED_MIN",
+    "GRID_BASS_AGREEMENT_FITTED_MIN",
+    "GRID_CONTOUR_VOICED_MIN",
+    "GRID_MELODY_TRANSCRIBED_MIN",
+    "GRID_RUNGS",
+    "GRID_SUFFIXES",
+    "GRID_TEMPO_LOW_CONFIDENCE_MAX",
+    "GRID_TONIC_DETECTED_MARGIN_MIN",
+    "GRID_TONIC_FITTED_MARGIN_MIN",
+    "GRID_TUNING_OFFSET_FLAG_CENTS",
+    "HARMONY_SOURCES",
+    "MELODY_SOURCES",
+    "RUNGS",
+    "ConfidenceGrid",
+    "bass_hint_agreement_from_hints",
+    "classify_harmony_source",
+    "classify_melody_source",
+    "confidence_grid",
+    "contour_voiced_fraction",
+    "rung_filename_suffix",
+    "rung_for",
+    "store_confidence_grid",
+]
+
+# Starter thresholds, calibrated by TBD:P0.8/V2 against the synthetic
+# benchmark (DESIGN A5/A6: "Grid thresholds ... TBD:P0.8/V2"). Every
+# grid threshold lives in this block; no other module redefines one.
+# Derivations from the raw scores' scales:
+# - melody confidence (T2.6) is a [0, 1] product (mean note conf x
+#   coverage x dominant share): 0.50 demands e.g. 0.8-mean-conf notes
+#   covering ~2/3 of the segment as the dominant line -- clear
+#   evidence a note head, not a guess, carries the melody.
+# - contour voiced fraction: BP contour frames are uniform-time, so
+#   the voiced fraction IS the contour's segment coverage; 0.30
+#   (a line present for ~1/3 of frames, rests excluded) is the
+#   lowest coverage from which contour notes are derivable at all.
+# - tonic margin (A3) is a correlation gap in [0, 2]: 0.15 = a
+#   clearly separated KS winner, 0.05 = any weak separation.
+# - bass-hint agreement (below) is a [0, 1] within-bar stability
+#   share: 0.75 = at least 3/4 of bars have a stable root,
+#   0.50 = at least half. Boundaries are inclusive (>= passes),
+#   except the tempo flag, which is strict (< passes as low).
+GRID_MELODY_TRANSCRIBED_MIN = 0.50
+GRID_CONTOUR_VOICED_MIN = 0.30
+GRID_TONIC_FITTED_MARGIN_MIN = 0.15
+GRID_TONIC_DETECTED_MARGIN_MIN = 0.05
+GRID_BASS_AGREEMENT_FITTED_MIN = 0.75
+GRID_BASS_AGREEMENT_DETECTED_MIN = 0.50
+# |tuning| >= 25 cents puts audio a quarter-tone toward the neighbour
+# pitch class, where PC folding gets unreliable -- flag only, the
+# rung mapping itself does not consume tuning.
+GRID_TUNING_OFFSET_FLAG_CENTS = 25.0
+# Same scale point A4 uses for its low-confidence unit (0.30).
+GRID_TEMPO_LOW_CONFIDENCE_MAX = _TEMPO_LOW_CONFIDENCE_THRESHOLD
+
+MELODY_SOURCES: tuple[str, ...] = ("transcribed", "contour", "chord-tone")
+HARMONY_SOURCES: tuple[str, ...] = ("fitted", "detected", "drone")
+RUNGS: tuple[str, ...] = ("L2", "L1", "L0")
+
+# Frozen 9-cell table (DESIGN section 8 / A5-A6 appendix): re-tuning
+# thresholds must never remap a cell without a Decision.
+GRID_RUNGS: dict[tuple[str, str], str] = {
+    ("transcribed", "fitted"): "L2",
+    ("transcribed", "detected"): "L2",
+    ("transcribed", "drone"): "L1",
+    ("contour", "fitted"): "L2",
+    ("contour", "detected"): "L2",
+    ("contour", "drone"): "L1",
+    ("chord-tone", "fitted"): "L1",
+    ("chord-tone", "detected"): "L1",
+    ("chord-tone", "drone"): "L0",
+}
+GRID_SUFFIXES: dict[str, str] = {"L2": "", "L1": "-L1", "L0": "-L0"}
+
+
+@dataclass(frozen=True)
+class ConfidenceGrid:
+    """A6 result for one segment: sources, rung, raw scores, flags.
+
+    ``melody_confidence`` echoes the T2.6 raw score (already persisted
+    by the transcription stage; A6 does not duplicate it in the
+    sidecar). ``edge`` snapshots the A2 segment edge flag (persisted
+    as ``segments.edge``, owned by A2); ``tuning_offset`` /
+    ``low_tempo_confidence`` are A6 flag snapshots taken at grid
+    time. ``None`` raw scores mean upstream had not run; they
+    classify as absent evidence, never as an error.
+    """
+
+    melody_source: str
+    harmony_source: str
+    rung: str
+    melody_confidence: float | None
+    contour_voiced_fraction: float | None
+    tonic_margin: float | None
+    bass_hint_agreement: float | None
+    edge: bool
+    tuning_offset: bool
+    low_tempo_confidence: bool
+
+
+def _grid_unit_score(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not math.isfinite(value):
+        raise ValueError(f"{name} must be finite or None, got {value!r}")
+    result = float(value)
+    if not 0.0 <= result <= 1.0:
+        raise ValueError(f"{name} must be in [0, 1], got {value!r}")
+    return result
+
+
+def _grid_margin(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not math.isfinite(value):
+        raise ValueError(f"tonic_margin must be finite or None, got {value!r}")
+    return float(value)
+
+
+def contour_voiced_fraction(voiced: list[bool] | tuple[bool, ...] | None) -> float | None:
+    """Contour coverage: voiced share of BP contour frames, or ``None``.
+
+    ``None``/empty input (T2.6 contour not persisted) yields ``None``.
+    Frames are uniform-time, so this share is the contour's coverage
+    of the segment -- the raw score :func:`classify_melody_source`
+    thresholds.
+    """
+    if not voiced:
+        return None
+    flags = cast("list[object] | tuple[object, ...]", voiced)  # object view: runtime guard
+    for flag in flags:
+        if not isinstance(flag, bool):
+            raise ValueError(f"contour voiced flags must be bools, got {type(flag).__name__}")
+    return sum(1 for flag in voiced if flag) / len(voiced)
+
+
+def bass_hint_agreement_from_hints(
+    hints: tuple[int | None, ...] | list[int | None],
+) -> float | None:
+    """Within-bar bass-hint agreement in [0, 1], or ``None`` if unusable.
+
+    Hints are per half-bar (A5), paired into bars as (0, 1), (2, 3),
+    ...; agreement is the share of complete pairs whose halves are
+    both present and equal (a stable bar root R1 can merge). A pair
+    touching a silent (``None``) half-bar disagrees. Fewer than one
+    complete pair yields ``None``; a trailing unpaired hint is
+    ignored by this score.
+    """
+    for hint in hints:
+        if hint is not None and (type(hint) is not int or not 0 <= hint <= 11):
+            raise ValueError(f"bass_root_hints must be PCs in 0..11 or None, got {hint!r}")
+    pairs = [(hints[i], hints[i + 1]) for i in range(0, len(hints) - 1, 2)]
+    if not pairs:
+        return None
+    agreeing = sum(1 for first, second in pairs if first is not None and first == second)
+    return agreeing / len(pairs)
+
+
+def classify_melody_source(
+    melody_confidence: float | None,
+    contour_voiced_fraction: float | None,
+) -> str:
+    """Melody source from raw scores (pure; boundaries inclusive).
+
+    ``"transcribed"`` at/above ``GRID_MELODY_TRANSCRIBED_MIN``;
+    else ``"contour"`` at/above ``GRID_CONTOUR_VOICED_MIN`` voiced
+    coverage; else ``"chord-tone"`` (no usable line -- downstream
+    falls back to chord tones). ``None`` scores count as absent
+    evidence (0.0), never an error.
+    """
+    melody = _grid_unit_score(melody_confidence, "melody_confidence")
+    contour = _grid_unit_score(contour_voiced_fraction, "contour_voiced_fraction")
+    if melody is not None and melody >= GRID_MELODY_TRANSCRIBED_MIN:
+        return "transcribed"
+    if contour is not None and contour >= GRID_CONTOUR_VOICED_MIN:
+        return "contour"
+    return "chord-tone"
+
+
+def classify_harmony_source(
+    *,
+    tonic_margin: float | None = None,
+    bass_hint_agreement: float | None = None,
+    key_disagreement: bool = False,
+) -> str:
+    """Harmony source from raw scores (pure; boundaries inclusive).
+
+    ``"fitted"`` requires BOTH evidences at fitted level (tonic
+    margin and bass-hint agreement) and no A3-vs-A5 key disagreement
+    -- a fitted progression claim needs a separated tonic AND stable
+    detected roots agreeing with it. ``"detected"`` needs EITHER
+    evidence at detected level (roots/tonic found, fit unproven).
+    Otherwise ``"drone"``. ``None`` scores count as absent evidence.
+    """
+    margin = _grid_margin(tonic_margin)
+    agreement = _grid_unit_score(bass_hint_agreement, "bass_hint_agreement")
+    if (
+        not key_disagreement
+        and margin is not None
+        and margin >= GRID_TONIC_FITTED_MARGIN_MIN
+        and agreement is not None
+        and agreement >= GRID_BASS_AGREEMENT_FITTED_MIN
+    ):
+        return "fitted"
+    if (margin is not None and margin >= GRID_TONIC_DETECTED_MARGIN_MIN) or (
+        agreement is not None and agreement >= GRID_BASS_AGREEMENT_DETECTED_MIN
+    ):
+        return "detected"
+    return "drone"
+
+
+def rung_for(melody_source: str, harmony_source: str) -> str:
+    """Frozen 9-cell rung for a source pair; ``ValueError`` off-vocabulary."""
+    if melody_source not in MELODY_SOURCES:
+        raise ValueError(f"melody_source must be one of {MELODY_SOURCES}, got {melody_source!r}")
+    if harmony_source not in HARMONY_SOURCES:
+        raise ValueError(f"harmony_source must be one of {HARMONY_SOURCES}, got {harmony_source!r}")
+    return GRID_RUNGS[(melody_source, harmony_source)]
+
+
+def rung_filename_suffix(rung: str) -> str:
+    """Filename suffix for a rung: L2 ``""``, L1 ``"-L1"``, L0 ``"-L0"``."""
+    if rung not in GRID_SUFFIXES:
+        raise ValueError(f"rung must be one of {RUNGS}, got {rung!r}")
+    return GRID_SUFFIXES[rung]
+
+
+def confidence_grid(
+    *,
+    melody_confidence: float | None = None,
+    contour_voiced_fraction: float | None = None,
+    tonic_margin: float | None = None,
+    bass_hint_agreement: float | None = None,
+    key_disagreement: bool = False,
+    edge: bool = False,
+    tuning_cents: float | None = None,
+    tempo_confidence: float | None = None,
+) -> ConfidenceGrid:
+    """Run both classifiers + the frozen table; snapshot the flags.
+
+    Flags are snapshots, not rung inputs: ``tuning_offset`` when
+    ``|tuning_cents| >= GRID_TUNING_OFFSET_FLAG_CENTS`` (``False``
+    when tuning is unknown), ``low_tempo_confidence`` when
+    ``tempo_confidence < GRID_TEMPO_LOW_CONFIDENCE_MAX`` (strict;
+    ``False`` when unknown). ``edge`` echoes the A2 segment flag.
+    """
+    melody = _grid_unit_score(melody_confidence, "melody_confidence")
+    contour = _grid_unit_score(contour_voiced_fraction, "contour_voiced_fraction")
+    margin = _grid_margin(tonic_margin)
+    agreement = _grid_unit_score(bass_hint_agreement, "bass_hint_agreement")
+    tempo = _grid_unit_score(tempo_confidence, "tempo_confidence")
+    tuning: float | None = None
+    if tuning_cents is not None:
+        if isinstance(tuning_cents, bool) or not math.isfinite(tuning_cents):
+            raise ValueError(f"tuning_cents must be finite or None, got {tuning_cents!r}")
+        tuning = float(tuning_cents)
+    melody_source = classify_melody_source(melody, contour)
+    harmony_source = classify_harmony_source(
+        tonic_margin=margin,
+        bass_hint_agreement=agreement,
+        key_disagreement=key_disagreement,
+    )
+    return ConfidenceGrid(
+        melody_source=melody_source,
+        harmony_source=harmony_source,
+        rung=rung_for(melody_source, harmony_source),
+        melody_confidence=melody,
+        contour_voiced_fraction=contour,
+        tonic_margin=margin,
+        bass_hint_agreement=agreement,
+        edge=bool(edge),
+        tuning_offset=tuning is not None and abs(tuning) >= GRID_TUNING_OFFSET_FLAG_CENTS,
+        low_tempo_confidence=tempo is not None and tempo < GRID_TEMPO_LOW_CONFIDENCE_MAX,
+    )
+
+
+def store_confidence_grid(sidecar: "Sidecar", segment: "Segment", grid: ConfidenceGrid) -> None:
+    """Write ``grid`` onto an existing sidecar segment record (in place).
+
+    Writes the A6-owned fields only (sources, rung, raw contour /
+    margin / agreement scores, and the tuning/tempo flag snapshots).
+    ``segments.melody_confidence`` stays owned by the transcription
+    stage and ``segments.edge`` by A2 -- run/store those first; this
+    function neither overwrites nor duplicates them. Raises
+    ``ValueError`` if ``segment`` is not in ``sidecar.segments``.
+    """
+    if not any(record is segment for record in sidecar.segments):
+        raise ValueError("segment is not a record of this sidecar")
+    segment.melody_source = grid.melody_source
+    segment.harmony_source = grid.harmony_source
+    segment.rung = grid.rung
+    segment.contour_voiced_fraction = grid.contour_voiced_fraction
+    segment.tonic_margin = grid.tonic_margin
+    segment.bass_hint_agreement = grid.bass_hint_agreement
+    segment.tuning_offset = grid.tuning_offset
+    segment.low_tempo_confidence = grid.low_tempo_confidence
