@@ -486,8 +486,9 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | Min-gap rule | `max(0.03, 0.3 × median IOI)` seconds, NO upper cap (old 0.35 s cap banned) — starter | #25 | V2/V6 |
 | T2.3 acceptance | fast 16ths @140 bpm: ≥80% notes kept — test gate | #25 | V2 |
 | T2.4 golden tolerance | onset ±50 ms, pitch EXACT, count abs diff ≤ max(1, ceil(0.10 × golden_count)) — test tolerance, frozen | #26 | V6 |
-| Melody confidence formula | duration-weighted mean note conf × line-coverage (notes time / segment time) × dominant-line share — starter formula; no further numeric constants pinned | #28 | V2/V6 |
+| Melody confidence formula | duration-weighted mean note conf × line-coverage (notes time / segment time) × dominant-line share — starter formula, definitions pinned in `transcription.melody_confidence` docstring (mean/share over dominant line vs all notes; coverage = dominant union time clipped to segment); no further numeric constants pinned, grid thresholds stay `#22 TBD:P0.8/V2` | #28 | V2/V6 |
 | Contour persistence | f0 per frame rounded to 1 decimal Hz + voiced flag (~86 fps × 32 s ≈ 2.8k values) — frozen format | #28 | V6 |
+| Contour voiced rule | frame voiced iff BP posteriorgram frame max ≥ `CONTOUR_VOICED_THRESHOLD` = wheel `FRAME_THRESHOLD` 0.3 (`inference.py:418` scale borrowed for contour head) — starter, rationale in `transcription.contour_to_sidecar` | #28 | V2/V6 |
 | RMVPE spike segmentation (P0.5) | split at pitch jumps ≥0.7 st, min note dur 80 ms; median-filter width — unpinned (spike records it) — starter | #6 | V2/V6 |
 | RMVPE weights (P0.5/T2.5) | ~361 MB to XDG cache `~/.cache/musso/models/rmvpe.onnx`, NEVER repo; exact URL/sha256/size recorded at fetch (HF `lj1995/VoiceConversionWebUI`) — frozen path, CONDITIONAL on trigger | #6, #27 | V6 |
 | RMVPE trigger | BP-only hook recall <ceil(0.8n) OR note-F1 gate fails on P0.7/P0.2 fixtures; P0.7 result: hook 9/10 PASS, note-F1 1/10 FAIL → trigger MET | #6; PR #66 (P0.7) | V6 |
@@ -723,4 +724,16 @@ user-appended segment records use `segments.source` with `source="user"`.
 | segments.bassline | A5 (#19) | segment_stats |
 | segments.slot_weights | A5 (#19) | segment_stats |
 | segments.slot_energy | A5 (#19) | segment_stats |
+| segments.melody_confidence | T2.6 (#28) | transcription |
+| segments.contour_f0_hz | T2.6 (#28) | transcription |
+| segments.contour_voiced | T2.6 (#28) | transcription |
 | chosen | R1 (#42) | core |
+
+`segments.melody_confidence` / `segments.contour_f0_hz` /
+`segments.contour_voiced` (T2.6/#28) are direct products of the BP
+transcription stage, hence stage key `transcription` (not A5's
+`segment_stats`, which derives statistics from the posteriorgram
+later): per-segment melody confidence and the persisted contour
+head (f0/frame 1-decimal Hz + voiced flag, ~86 fps × 32 s ≈ 2.8k
+values per list). Contour pair is both-or-neither, equal lengths;
+`None` until T2.6 runs.
