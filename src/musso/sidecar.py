@@ -29,6 +29,11 @@ DESIGN appendix together):
     segments.end_s      A2 (#16)        analysis
     segments.source     A2 (#16)        analysis
     segments.centroid_hz A1 (#14)       analysis
+    segments.tempo_bpm  A4 (#18)        analysis
+    segments.bar_phase_s A4 (#18)       analysis
+    segments.unit_bars  A4 (#18)        analysis
+    segments.tempo_confidence A4 (#18)  analysis
+    segments.tempo_alternates_bpm A4 (#18) analysis
     chosen              R1 (#42)        core
 
 ``stage_versions`` itself is the registered field; its subkeys are
@@ -40,6 +45,16 @@ user-appended records use the same field with ``source="user"``.
 spectral centroid in Hz, written by A2 by averaging A1's per-frame
 centroid over the candidate window; ``None`` when not yet computed
 (old files without the key load as ``None``).
+``segments.tempo_bpm`` / ``bar_phase_s`` / ``unit_bars`` /
+``tempo_confidence`` / ``tempo_alternates_bpm`` (registered by
+A4/#18): the segment-local tempo + bar grid from
+:func:`musso.analysis.estimate_tempo` run on that segment —
+``bar_phase_s`` is relative to the segment start (``start_s``),
+``unit_bars`` is 4 (8 when confidence is low; the no-periodicity
+fallback is 100 bpm / 4 bars / low confidence), ``tempo_confidence``
+is in ``[0, 1]`` and ``tempo_alternates_bpm`` lists octave-alternate
+tempi. All ``None`` / ``[]`` when not yet computed (old files without
+the keys load as ``None`` / ``[]``).
 
 Segments are append-only records keyed, with the sidecar-level
 ``pcm_hash``, by ``(pcm_hash, start_s, end_s, source)``: a future GUI's
@@ -95,7 +110,19 @@ STAGE_VERSION_KEYS: tuple[str, ...] = (
 _SIDECAR_FIELDS = frozenset(
     {"schema", "stage_versions", "pcm_hash", "duration_s", "peaks", "segments", "chosen"}
 )
-_SEGMENT_FIELDS = frozenset({"start_s", "end_s", "source", "centroid_hz"})
+_SEGMENT_FIELDS = frozenset(
+    {
+        "start_s",
+        "end_s",
+        "source",
+        "centroid_hz",
+        "tempo_bpm",
+        "bar_phase_s",
+        "unit_bars",
+        "tempo_confidence",
+        "tempo_alternates_bpm",
+    }
+)
 
 # Single machine-readable source for the field registry (see module
 # docstring table / DESIGN appendix): field -> (owning task, stage_version key).
@@ -112,6 +139,11 @@ FIELD_REGISTRY: dict[str, tuple[str, str]] = {
     "segments.end_s": ("A2 (#16)", "analysis"),
     "segments.source": ("A2 (#16)", "analysis"),
     "segments.centroid_hz": ("A1 (#14)", "analysis"),
+    "segments.tempo_bpm": ("A4 (#18)", "analysis"),
+    "segments.bar_phase_s": ("A4 (#18)", "analysis"),
+    "segments.unit_bars": ("A4 (#18)", "analysis"),
+    "segments.tempo_confidence": ("A4 (#18)", "analysis"),
+    "segments.tempo_alternates_bpm": ("A4 (#18)", "analysis"),
     "chosen": ("R1 (#42)", "core"),
 }
 
@@ -175,6 +207,10 @@ def _default_stage_versions() -> dict[str, str]:
     return {key: "0" for key in STAGE_VERSION_KEYS}
 
 
+def _empty_tempos() -> list[float]:
+    return []
+
+
 @dataclass
 class Segment:
     """One segment record inside a sidecar.
@@ -188,6 +224,12 @@ class Segment:
     end_s: float
     source: str = "auto"
     centroid_hz: float | None = None
+    # A4 (#18) segment-local tempo/bar grid; None/[] until computed.
+    tempo_bpm: float | None = None
+    bar_phase_s: float | None = None
+    unit_bars: int | None = None
+    tempo_confidence: float | None = None
+    tempo_alternates_bpm: list[float] = field(default_factory=_empty_tempos)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -195,6 +237,11 @@ class Segment:
             "end_s": self.end_s,
             "source": self.source,
             "centroid_hz": self.centroid_hz,
+            "tempo_bpm": self.tempo_bpm,
+            "bar_phase_s": self.bar_phase_s,
+            "unit_bars": self.unit_bars,
+            "tempo_confidence": self.tempo_confidence,
+            "tempo_alternates_bpm": list(self.tempo_alternates_bpm),
         }
 
 
@@ -323,6 +370,36 @@ class Sidecar:
                 centroid = _check_number(segment_obj.centroid_hz, f"{base}.centroid_hz")
                 if centroid < 0.0:
                     raise _fail(f"{base}.centroid_hz", "negative centroid_hz")
+            if segment_obj.tempo_bpm is not None:
+                tempo = _check_number(segment_obj.tempo_bpm, f"{base}.tempo_bpm")
+                if tempo <= 0.0:
+                    raise _fail(f"{base}.tempo_bpm", "tempo_bpm must be positive")
+            if segment_obj.bar_phase_s is not None:
+                phase = _check_number(segment_obj.bar_phase_s, f"{base}.bar_phase_s")
+                if phase < 0.0:
+                    raise _fail(f"{base}.bar_phase_s", "negative bar_phase_s")
+            if segment_obj.unit_bars is not None:
+                unit: object = cast(object, segment_obj.unit_bars)
+                if isinstance(unit, bool) or not isinstance(unit, int):
+                    raise _fail(f"{base}.unit_bars", f"expected int, got {type(unit).__name__}")
+                if unit <= 0:
+                    raise _fail(f"{base}.unit_bars", "unit_bars must be positive")
+            if segment_obj.tempo_confidence is not None:
+                confidence = _check_number(segment_obj.tempo_confidence, f"{base}.tempo_confidence")
+                if not 0.0 <= confidence <= 1.0:
+                    raise _fail(f"{base}.tempo_confidence", "tempo_confidence outside [0, 1]")
+            alternates: object = cast(object, segment_obj.tempo_alternates_bpm)
+            if not isinstance(alternates, (list, tuple)):
+                raise _fail(
+                    f"{base}.tempo_alternates_bpm",
+                    f"expected list, got {type(alternates).__name__}",
+                )
+            for alt_index, alt_value in enumerate(
+                cast("tuple[object, ...] | list[object]", alternates)
+            ):
+                alt_path = f"{base}.tempo_alternates_bpm[{alt_index}]"
+                if _check_number(alt_value, alt_path) <= 0.0:
+                    raise _fail(alt_path, "alternate tempo must be positive")
 
         chosen: object = cast(object, self.chosen)
         if not isinstance(chosen, dict):
@@ -437,12 +514,56 @@ class Sidecar:
                 centroid_value = _check_number(centroid_raw, f"{base}.centroid_hz")
                 if centroid_value < 0.0:
                     raise _fail(f"{base}.centroid_hz", "negative centroid_hz")
+            tempo_raw: object = seg_map.get("tempo_bpm")
+            tempo_value: float | None = None
+            if tempo_raw is not None:
+                tempo_value = _check_number(tempo_raw, f"{base}.tempo_bpm")
+                if tempo_value <= 0.0:
+                    raise _fail(f"{base}.tempo_bpm", "tempo_bpm must be positive")
+            phase_raw: object = seg_map.get("bar_phase_s")
+            phase_value: float | None = None
+            if phase_raw is not None:
+                phase_value = _check_number(phase_raw, f"{base}.bar_phase_s")
+                if phase_value < 0.0:
+                    raise _fail(f"{base}.bar_phase_s", "negative bar_phase_s")
+            unit_raw: object = seg_map.get("unit_bars")
+            unit_value: int | None = None
+            if unit_raw is not None:
+                if isinstance(unit_raw, bool) or not isinstance(unit_raw, int):
+                    raise _fail(f"{base}.unit_bars", f"expected int, got {type(unit_raw).__name__}")
+                if unit_raw <= 0:
+                    raise _fail(f"{base}.unit_bars", "unit_bars must be positive")
+                unit_value = unit_raw
+            confidence_raw: object = seg_map.get("tempo_confidence")
+            confidence_value: float | None = None
+            if confidence_raw is not None:
+                confidence_value = _check_number(confidence_raw, f"{base}.tempo_confidence")
+                if not 0.0 <= confidence_value <= 1.0:
+                    raise _fail(f"{base}.tempo_confidence", "tempo_confidence outside [0, 1]")
+            alternates_raw: object = seg_map.get("tempo_alternates_bpm", [])
+            if not isinstance(alternates_raw, list):
+                raise _fail(
+                    f"{base}.tempo_alternates_bpm",
+                    f"expected list, got {type(alternates_raw).__name__}",
+                )
+            alternates_value: list[float] = []
+            for alt_index, alt_value in enumerate(cast(list[object], alternates_raw)):
+                alt_path = f"{base}.tempo_alternates_bpm[{alt_index}]"
+                checked_alt = _check_number(alt_value, alt_path)
+                if checked_alt <= 0.0:
+                    raise _fail(alt_path, "alternate tempo must be positive")
+                alternates_value.append(checked_alt)
             segments.append(
                 Segment(
                     start_s=_check_number(seg_map["start_s"], f"{base}.start_s"),
                     end_s=_check_number(seg_map["end_s"], f"{base}.end_s"),
                     source=cast(str, seg_map.get("source", "auto")),
                     centroid_hz=centroid_value,
+                    tempo_bpm=tempo_value,
+                    bar_phase_s=phase_value,
+                    unit_bars=unit_value,
+                    tempo_confidence=confidence_value,
+                    tempo_alternates_bpm=alternates_value,
                 )
             )
 
