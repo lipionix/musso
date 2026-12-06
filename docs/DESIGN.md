@@ -421,6 +421,8 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | A1 acceptance gates | argmax pc correct ≥95% of 0.5 s frames; 5-min fixture stage wall-time median-of-3 <2 s (record-only below hardware floor) — test gates | #14 | V2 |
 | A1b parity trigger | corr ≥0.95 chroma vs librosa 1.0.1 → hand-rolled confirmed; <0.95 → fallback-extra task; hand-rolled DSP >~300 lines → re-evaluate — dev-only triggers | #15; DESIGN C-17 | V6 |
 | Tuning estimate | median over strong peaks (top-5 per frame, 100–2000 Hz, frames flatness <0.3) of signed distance to nearest semitone grid → `tuning_cents` — starter | #17 | V2/V6 |
+| Tuning peak strength | peaks ≥0.1× the frame's strongest peak (excludes ~−31 dB Hann sidelobe maxima that would poison the median on pure tones) — starter | #17 | V2/V6 |
+| Whole-track tonic | duration-weighted PC histogram from A1 aggregated (unmapped) chroma correlated against the 24 KS templates (appendix below); top-2 + margin stored under sidecar `tonic` — frozen templates, starter estimator | #17 | V2/V6 |
 | Tuning acceptance | detuned +40c fixture → estimate within ±15c — test gate | #17 | V2 |
 
 ### A2/A2b: segment candidates
@@ -704,6 +706,10 @@ user-appended segment records use `segments.source` with `source="user"`.
 | segments.end_s | A2 (#16) | analysis |
 | segments.source | A2 (#16) | analysis |
 | segments.centroid_hz | A1 (#14) | analysis |
+| tuning_cents | A3 (#17) | analysis |
+| tonic | A3 (#17) | analysis |
+| segments.score | A2 (#16) | analysis |
+| segments.edge | A2 (#16) | analysis |
 | segments.tempo_bpm | A4 (#18) | analysis |
 | segments.bar_phase_s | A4 (#18) | analysis |
 | segments.unit_bars | A4 (#18) | analysis |

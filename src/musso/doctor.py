@@ -1,9 +1,9 @@
 """Environment checks for ``musso --doctor`` (F2, issue #10).
 
 Every line is prefixed ``PASS``/``FAIL``/``WARN``/``INFO``. Hard checks
-(python range, ffmpeg/ffprobe, runtime imports, cache writability) FAIL
-the run with exit 1; the model file only WARNS while pending T2.1, and
-CPU/RAM are informational. This module must never raise.
+(python range, ffmpeg/ffprobe, runtime imports, vendored model sha256,
+cache writability) FAIL the run with exit 1; CPU/RAM are informational.
+This module must never raise.
 """
 
 import importlib
@@ -16,7 +16,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import IO
 
-_DEFAULT_MODEL_PATH = Path(__file__).parent / "models" / "nmp.onnx"
+from musso.model import MODEL_SHA256, ModelError, verify_model
+from musso.model import model_path as default_model_path
+
 _INSTALL_HINT = "hint: pacman -S ffmpeg (Arch)"
 
 
@@ -143,18 +145,20 @@ def run_doctor(
         status, line = _package_check(package)
         record(status, line)
 
-    # Model: vendored by T2.1; pending is a warning, never a failure.
-    model = _DEFAULT_MODEL_PATH if model_path is None else model_path
+    # Model: vendored by T2.1; missing/corrupt (sha256 mismatch) FAILs.
+    model = default_model_path() if model_path is None else model_path
     try:
-        size = model.stat().st_size if model.is_file() else None
-    except Exception:  # noqa: BLE001 - doctor must never raise
-        size = None
-    if size is None:
-        record("WARN", f"WARN model pending T2.1: {model} not found")
-    elif size > 0:
-        record("PASS", f"PASS model: {model} ({size} bytes)")
+        verified = verify_model(model)
+        size = verified.stat().st_size
+    except ModelError as exc:
+        record("FAIL", f"FAIL model: {exc}")
+    except Exception as exc:  # noqa: BLE001 - doctor must never raise
+        record("FAIL", f"FAIL model: {model}: {exc}")
     else:
-        record("FAIL", f"FAIL model: {model} is empty")
+        record(
+            "PASS",
+            f"PASS model: {verified} ({size} bytes, sha256 {MODEL_SHA256})",
+        )
 
     # Cache dir writable.
     env = os.environ if environ is None else environ
