@@ -203,12 +203,20 @@ Frozen timbre fingerprints (deviations only via the named fixes):
 
 - **Primitives.** JS-rounding everywhere (`floor(x+0.5)`, never
   bankers rounding); tri4 asymmetric levels kept verbatim
-  (`round((4*|frac(ph)−0.5|−1)*7.5)/7.5`); pulse zero-meaned per duty
-  (spectrum-transparent fix for DC offset); phases integrated by cumsum
+  (`round((4*|frac(ph)−0.5|−1)*7.5)/7.5`); pulse raw
+  `frac(ph) < duty ? +1 : −1` (synth.ts), zero-meaned per duty by
+  subtracting `(2·duty−1)` (spectrum-transparent fix for DC offset;
+  harmonic magnitudes unchanged); bitcrush (synth.ts)
+  `s = 2^max(1,bits−1) − 0.5`, `js_round(clamp(x,−1,1)·s)/s` (clamp
+  before rounding, no dither); phases integrated by cumsum
   for **all** voices (pad and lead/bells — the old bell chirp bug);
-  1-pole LP `a = 1−exp(−2π·fc/sr)` with carried state; LFSR15 exact
-  algorithm (15-bit register, feedback bit0⊕bit6 into bit14, held output
-  between clocks — the NES APU short mode, faithful, not a mislabel);
+  1-pole LP `a = 1−exp(−2π·fc/sr)` with carried state; LFSR exact
+  algorithm (synth.ts `createLfsr`, 15-bit register both modes):
+  `reg = seed & 0x7fff || 1`, `acc = 0`, `out = +1`, tap = 1 (mode 15)
+  / 6 (mode 7); per sample `acc += max(1,hz)/sr`, then while
+  `acc >= 1`: `acc -= 1`, `fb = (reg ^ (reg >> tap)) & 1`,
+  `reg = (reg >> 1) | (fb << 14)`, `out = (reg & 1) ? +1 : −1` —
+  output sampled AFTER the shift and held between clocks;
   `midiHz = 440·2^((m−69)/12)`. Golden policy: exact primitive vectors
   committed with their generator (06 #8); one Phase-0 full-render
   calibration diff at 22050 Hz before any sample-rate change, then musso
