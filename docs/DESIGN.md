@@ -417,10 +417,12 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | Chroma mapping | sum magnitude over bins mapped MIDI 21–108 → pitch class, per-frame L2-normalised, output UNMAPPED pc bins (tuning applied in A5) — frozen | #14 | V6 |
 | Aggregation | mean over frames → 0.5 s frames; cap ~2400 aggregated frames by growing the aggregation window for very long files, logged — starter cap | #14; DESIGN C-20 (`TBD:A1`) | V2/V6 |
 | Spectral flatness | geometric/arithmetic mean of power over 50–8000 Hz, diagnostic only (not a penalty until calibrated) | #14 | V2/V6 |
-| Spectral centroid | magnitude-weighted mean freq per frame, averaged over candidate window → sidecar `centroid_hz` | #14 | V2/V6 |
+| Spectral centroid | magnitude-weighted mean freq per frame, averaged over candidate window → sidecar `segments.centroid_hz` | #14 | V2/V6 |
 | A1 acceptance gates | argmax pc correct ≥95% of 0.5 s frames; 5-min fixture stage wall-time median-of-3 <2 s (record-only below hardware floor) — test gates | #14 | V2 |
 | A1b parity trigger | corr ≥0.95 chroma vs librosa 1.0.1 → hand-rolled confirmed; <0.95 → fallback-extra task; hand-rolled DSP >~300 lines → re-evaluate — dev-only triggers | #15; DESIGN C-17 | V6 |
 | Tuning estimate | median over strong peaks (top-5 per frame, 100–2000 Hz, frames flatness <0.3) of signed distance to nearest semitone grid → `tuning_cents` — starter | #17 | V2/V6 |
+| Tuning peak strength | peaks ≥0.1× the frame's strongest peak (excludes ~−31 dB Hann sidelobe maxima that would poison the median on pure tones) — starter | #17 | V2/V6 |
+| Whole-track tonic | duration-weighted PC histogram from A1 aggregated (unmapped) chroma correlated against the 24 KS templates (appendix below); top-2 + margin stored under sidecar `tonic` — frozen templates, starter estimator | #17 | V2/V6 |
 | Tuning acceptance | detuned +40c fixture → estimate within ±15c — test gate | #17 | V2 |
 
 ### A2/A2b: segment candidates
@@ -444,6 +446,8 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | Onset envelope | sum over bins of positive (half-wave-rectified) diffs of log-magnitude from A1 STFT — frozen definition | #18 | V6 |
 | Tempo search range | autocorrelation lags 60–200 bpm; octave fold prefers 70–180 bpm, weighted by autocorr peak, tie-break closer to 100 bpm; alternates stored — starter | #18 | V2/V6 |
 | Unit bars | 4 bars (8 when tempo confidence low); no-periodicity fallback nominal 100 bpm, 4-bar unit, low-confidence flag — starter | #18; DESIGN §6 | V2/V6 |
+| Tempo refinement | octave family of the autocorr seed refined sub-frame by maximising the folded beat profile over ±4% (0.1 bpm grid, parabolic); quality = folded score × max(interpolated autocorr, 0); near-ties (5%) prefer 70–180, then toward 100 bpm — starter | #18 | V2/V6 |
+| Confidence thresholds | seed autocorr <0.20 → no-periodicity fallback; chosen-tempo autocorr <0.30 → low confidence (8-bar unit); confidence = interpolated autocorr at chosen tempo — starter | #18 | V2/V6 |
 | Bar phase | argmax of onset envelope folded at bar period → `bar_phase_s` — frozen definition | #18 | V6 |
 | A4 acceptance gates | tempo ±2%, phase within 10% of a bar — test gates | #18 | V2 |
 | A4b refinement rule | agree with A4 within 2% → keep A4 phase; disagree with stronger periodicity → replace tempo/unit, recompute phase from note onsets — starter | #20 | V2/V6 |
@@ -701,4 +705,14 @@ user-appended segment records use `segments.source` with `source="user"`.
 | segments.start_s | A2 (#16) | analysis |
 | segments.end_s | A2 (#16) | analysis |
 | segments.source | A2 (#16) | analysis |
+| segments.centroid_hz | A1 (#14) | analysis |
+| tuning_cents | A3 (#17) | analysis |
+| tonic | A3 (#17) | analysis |
+| segments.score | A2 (#16) | analysis |
+| segments.edge | A2 (#16) | analysis |
+| segments.tempo_bpm | A4 (#18) | analysis |
+| segments.bar_phase_s | A4 (#18) | analysis |
+| segments.unit_bars | A4 (#18) | analysis |
+| segments.tempo_confidence | A4 (#18) | analysis |
+| segments.tempo_alternates_bpm | A4 (#18) | analysis |
 | chosen | R1 (#42) | core |
