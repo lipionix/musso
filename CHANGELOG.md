@@ -18,6 +18,100 @@ Maintenance (manual, per version — no release automation yet):
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
+Phase 2: Analysis (milestone v0.2.0, issues #14–#22 plus transcription
+prerequisites #23–#25, #27, #28).
+
+### Added
+
+- Coarse whole-track analysis A1 (#14, PR #81): single frozen STFT pass
+  (`scipy.signal.stft`, n_fft 4096, hop 1024) reused for all features;
+  magnitude-sum chroma (MIDI 21–108 → pitch class, per-frame
+  L2-normalised, unmapped — tuning applied later), mean aggregation to
+  0.5 s frames with a ~2400-frame cap that grows the window and logs,
+  per-frame log-energy, spectral flatness (diagnostic only) and
+  spectral centroid; parabolic-interpolated spectral-peak helpers for A3
+- Segment candidates A2 (#16, PR #95): cosine self-similarity on the
+  aggregated chroma, diagonal runs at 0.80 similarity (lag 2–32 s, min
+  run 8 s), score = distinct repeats (≥16 s apart) × min(duration, 32 s),
+  edge candidates (first/last 7%) kept and flagged, NMS, top-3 stored in
+  the sidecar with rank-1 as `chosen_segment`; files <32 s yield exactly
+  one whole-file candidate
+- Whole-track tonic + tuning A3 (#17, PR #94): duration-weighted pitch-
+  class histogram correlated against the 24 Krumhansl–Schmuckler
+  templates (top-2 + margin stored); `tuning_cents` = median signed
+  distance of strong STFT peaks (≥0.1× frame max, flatness <0.3) to the
+  nearest semitone grid
+- Tempo + bar phase A4 (#18, PR #96): onset envelope from positive
+  log-magnitude diffs, autocorrelation tempo search (60–200 bpm) with
+  octave folding toward 70–180 bpm and sub-frame refinement, bar phase
+  from the envelope folded at the bar period, `unit_bars` 4 (8 on low
+  confidence), nominal-100 bpm low-confidence fallback; segment-range
+  API for running on the A2-chosen segment
+- Tempo refinement A4b (#20, PR #99): note-onset autocorrelation at the
+  Basic Pitch annotations rate; agreement within 2% keeps the A4 grid,
+  stronger note periodicity replaces tempo/unit/phase; flux/notes
+  source and both estimates persisted
+- Segment stats A5 (#19, PR #99): Basic Pitch posteriorgram with the A3
+  tuning offset applied, pitch-class histogram, per-half-bar bass roots
+  (lowest salient pitch, Viterbi-smoothed with preset progressions as
+  transition priors only, chromatic override on salience margin),
+  bassline extraction, bar-boundary slot weights and slot energy;
+  segment-local tonic only flags disagreement with the whole-track tonic
+- 2-D confidence grid A6 (#22, PR #99): melody source
+  {transcribed, contour, chord-tone} × harmony source
+  {fitted, detected, drone} → rung L2/L1/L0 via the frozen 9-cell table
+  (filename suffixes: none / `-L1` / `-L0`); raw scores (melody
+  confidence, contour voiced fraction, tonic margin, bass-hint
+  agreement) and flags (edge, tuning offset, low tempo confidence)
+  persisted; no speech gate
+- Vocal self-similarity term A2b (#21, PR #99): RMVPE F0 contour folded
+  to pitch classes on the A2 grid, repeated-contour count (weight 1.0
+  starter) rescoring the A2 top-3 — sung choruses rank above loop-beat
+  decoys
+- Vendored Basic Pitch model T2.1 (#23, PR #80): pinned `nmp.onnx`
+  (sha256 checked at load), Apache-2.0 `LICENSE` + `THIRD_PARTY.md`
+- Own Basic Pitch inference glue T2.2 (#24, PR #97): 2 s windows with
+  upstream overlap/unwrap, wheel thresholds as named constants; notes,
+  264-bin contour posteriorgram, note/onset heads and per-frame contour
+  F0; load/inference failures return `None` + stderr, never traceback
+- Note post-processing T2.3 (#25, PR #98): dominant-line DP
+  (conf×dur×continuity), whole-line octave transpose once into MIDI
+  69–79, min-gap `max(0.03, 0.3 × median IOI)` salience thinning that
+  keeps repeated-note runs and phrase peaks, phrase cut at downbeat /
+  largest IOI gap; output is loop-local phrase bounds for R1
+- RMVPE dual-source promotion T2.5 (#27, PR #99): production RMVPE glue
+  (weights fetched once to the XDG cache, sha256-pinned, never vendored;
+  provenance in `THIRD_PARTY.md`); vocal-led segments take the RMVPE
+  line, instrumental the Basic Pitch line, agreement boosts confidence.
+  Transcription gates pass (vocal-like recall 100%, pitch-class F1
+  9/10); hook/BPM gate misses on the P0.2 fixtures are owned by A2/A4
+  and tracked for V2
+- Melody confidence + contour persistence T2.6 (#28, PR #99):
+  duration-weighted mean note confidence × line coverage × dominant-line
+  share; contour F0 (1-decimal Hz) + voiced flags persisted per segment
+  in the sidecar
+- Librosa parity oracle A1b (#15): disposable dev-only comparison —
+  histogram correlation vs librosa 1.0.1 mean 0.90 (trigger ≥0.95 not
+  met; definitions differ by design and A1's own argmax gate passes at
+  100%), so a librosa-behind-`[analysis]`-extra fallback task was filed
+  (#83) instead of widening scope
+
+### Changed
+
+- `--doctor` model check is now a hard FAIL/PASS on the pinned sha256
+  instead of a pending-T2.1 WARN (#23, PR #80); 0.30 voiced threshold
+  for contour persistence borrows the wheel frame threshold (#28)
+- Package version bumped `0.1.0` → `0.2.0` (this PR)
+
+### Docs
+
+- Stacked-PR merge protocol in `AGENTS.md` (#100): GitHub auto-closes a
+  PR whose base branch is deleted, so retarget children and merge
+  `main` in before deleting any base branch; recovery via recreating
+  the base at its old SHA
+
 ## [0.1.0] - 2026-12-06
 
 Phase 1: Foundation (milestone v0.1.0, issues #10–#13).
