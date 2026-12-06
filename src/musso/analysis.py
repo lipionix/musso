@@ -1346,3 +1346,270 @@ def estimate_tempo_from_pcm(
     lo = int(round(start * SAMPLE_RATE))
     hi = int(round(end * SAMPLE_RATE))
     return estimate_tempo(analyze_coarse(samples[lo:hi]))
+
+
+# --- A4b: tempo refinement from note onsets (issue #20) --------------------
+# Appended after A4; A4 code above is untouched and reused as-is (fold /
+# refine / phase helpers and confidence thresholds). A4's flux estimate is
+# the pre-transcription fallback; once BP notes exist for the chosen
+# segment, their onset train is the R08-C1 tempo source. Refinement never
+# mutates the flux estimate: it returns a RefinedTempo wrapper carrying
+# both estimates and which one won.
+
+if TYPE_CHECKING:  # noqa: E402
+    from collections.abc import Iterable  # noqa: E402
+
+    from musso.sidecar import Segment  # noqa: E402
+    from musso.transcription import NoteEvent, Transcription  # noqa: E402
+
+__all__ += [
+    "RefinedTempo",
+    "refine_tempo",
+    "store_refined_tempo",
+]
+
+# Note-onset train grid: BP annotates at SAMPLE_RATE // 256 fps
+# (transcription.ANNOTATIONS_FPS), so binning finer than that only adds
+# zero bins. The A4 STFT grid (~21.5 fps) is too coarse for note-train
+# autocorr at high bpm (a 126 bpm beat is 10.25 STFT frames and smears).
+_NOTE_TRAIN_GRID_HZ = float(SAMPLE_RATE // 256)
+# Agreement window (DESIGN A4b): notes tempo within this relative distance
+# of the flux tempo keeps the flux estimate (phase included).
+_REFINE_AGREE_REL = 0.02
+
+
+@dataclass(frozen=True)
+class RefinedTempo:
+    """A4b outcome: the winning estimate plus both candidates.
+
+    ``estimate`` is the final tempo/bar grid (the flux estimate when it
+    wins, else the notes estimate built by A4b). ``source`` is ``"flux"``
+    or ``"notes"`` -- which estimate won. ``flux_estimate`` is the A4
+    estimate passed in, ``notes_estimate`` the estimate derived from
+    note onsets (``None`` when there were no usable notes / no
+    periodicity). Tempo-estimate fields delegate to ``estimate`` for
+    callers that treat the wrapper like a :class:`TempoEstimate`.
+    """
+
+    estimate: TempoEstimate
+    source: str  # "flux" | "notes"
+    flux_estimate: TempoEstimate
+    notes_estimate: TempoEstimate | None = None
+
+    @property
+    def tempo_bpm(self) -> float:
+        return self.estimate.tempo_bpm
+
+    @property
+    def bar_phase_s(self) -> float:
+        return self.estimate.bar_phase_s
+
+    @property
+    def unit_bars(self) -> int:
+        return self.estimate.unit_bars
+
+    @property
+    def tempo_confidence(self) -> float:
+        return self.estimate.tempo_confidence
+
+    @property
+    def low_confidence(self) -> bool:
+        return self.estimate.low_confidence
+
+    @property
+    def tempo_alternates_bpm(self) -> tuple[float, ...]:
+        return self.estimate.tempo_alternates_bpm
+
+
+def _note_onsets(
+    notes: "Iterable[NoteEvent] | Transcription",
+    duration_s: float | None,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Segment-local ``(onset times s, weights, duration s)`` from notes.
+
+    Weights are note confidences clipped to ``[0, 1]``. Notes at/after
+    ``duration_s`` (when given) are dropped; when ``duration_s`` is
+    omitted the span ends at the last onset.
+    """
+    seq = cast("Iterable[NoteEvent]", getattr(notes, "notes", notes))
+    starts: list[float] = []
+    weights: list[float] = []
+    for note in seq:
+        start = float(note.start)
+        confidence = float(note.confidence)
+        if not (math.isfinite(start) and math.isfinite(confidence)):
+            raise ValueError("note start/confidence must be finite")
+        if start < 0.0:
+            raise ValueError(f"note starts are segment-local (>= 0), got {start}")
+        starts.append(start)
+        weights.append(min(max(confidence, 0.0), 1.0))
+    if duration_s is None:
+        duration = max(starts) if starts else 0.0
+    else:
+        duration = float(duration_s)
+        if not math.isfinite(duration) or duration <= 0.0:
+            raise ValueError(f"duration_s must be positive and finite, got {duration_s!r}")
+    times = np.asarray(starts, dtype=np.float64)
+    env = np.asarray(weights, dtype=np.float64)
+    if duration_s is not None and times.size:
+        inside = times < duration
+        times, env = times[inside], env[inside]
+    return times, env, duration
+
+
+def _notes_tempo_estimate(
+    times: np.ndarray, env: np.ndarray, duration_s: float
+) -> TempoEstimate | None:
+    """Tempo/bar grid from a note-onset train, A4's rules on notes.
+
+    Autocorrelation (biased, zero-lag normalised, FFT) of the onset
+    train binned at the BP annotations rate seeds the tempo; the seed's
+    octave family (x/>/÷ 2, x/>/÷ 4 checked) is refined sub-frame by
+    maximising the folded beat profile (+/-4 %, via A4's
+    :func:`_refine_bpm` on the exact onset times), scored and
+    tie-broken exactly as A4 (quality = folded score x max(interpolated
+    autocorr, 0); near-ties prefer 70-180 bpm, then toward 100 bpm).
+    Confidence / low-confidence / unit follow A4's thresholds. Bar
+    phase is A4's folded-at-bar-period argmax on the note onsets
+    (confidence-weighted), segment-local. ``None`` when the train has
+    no usable periodicity (too short, silent, or seed autocorr below
+    A4's no-periodicity threshold).
+    """
+    grid_hz = _NOTE_TRAIN_GRID_HZ
+    n = int(math.ceil(duration_s * grid_hz))
+    lag_min = int(math.ceil(60.0 * grid_hz / TEMPO_SEARCH_MAX_BPM))
+    lag_max = int(math.floor(60.0 * grid_hz / TEMPO_SEARCH_MIN_BPM))
+    if n <= lag_max or env.shape[0] == 0 or float(np.sum(env)) <= 0.0:
+        return None
+    train = np.zeros(n, dtype=np.float64)
+    bins = np.round(times * grid_hz).astype(np.int64)
+    inside = (bins >= 0) & (bins < n)
+    np.add.at(train, bins[inside], env[inside])
+    centred = train - float(np.mean(train))
+    energy = float(np.dot(centred, centred))
+    if energy <= 0.0 or not math.isfinite(energy):
+        return None
+    spectrum = np.fft.rfft(centred, n=2 * n)
+    autocorr = np.fft.irfft(spectrum * np.conjugate(spectrum))[:n] / energy
+    lags = np.arange(lag_min, lag_max + 1)
+    seed_lag = int(lags[int(np.argmax(autocorr[lags]))])
+    seed_ac = float(autocorr[seed_lag])
+    if seed_ac < _NO_PERIODICITY_AUTOCORR:
+        return None
+    refined_lag = float(seed_lag)
+    if 0 < seed_lag < n - 1:
+        left, mid, right = float(autocorr[seed_lag - 1]), seed_ac, float(autocorr[seed_lag + 1])
+        denom = left - 2.0 * mid + right
+        if denom < 0.0:
+            refined_lag += float(np.clip(0.5 * (left - right) / denom, -1.0, 1.0))
+    seed_bpm = 60.0 * grid_hz / refined_lag
+
+    candidates: list[_TempoCandidate] = []
+    for factor in (0.25, 0.5, 1.0, 2.0, 4.0):
+        bpm = _refine_bpm(times, env, seed_bpm * factor)
+        if bpm is None:
+            continue
+        ac = float(np.interp(60.0 * grid_hz / bpm, np.arange(n, dtype=np.float64), autocorr))
+        quality = _fold_beat_score(times, env, bpm) * max(ac, 0.0)
+        candidates.append(_TempoCandidate(bpm=bpm, quality=quality, autocorr=ac))
+    deduped: list[_TempoCandidate] = []
+    for cand in sorted(candidates, key=lambda c: -c.quality):
+        if all(abs(cand.bpm - kept.bpm) > 0.5 for kept in deduped):
+            deduped.append(cand)
+    if not deduped:
+        return None
+    best_quality = max(c.quality for c in deduped)
+    if best_quality <= 0.0:
+        return None
+    # Same near-tie preference as A4 (see estimate_tempo).
+    ties = [c for c in deduped if c.quality >= best_quality * (1.0 - _TIE_REL_TOLERANCE)]
+    preferred = [c for c in ties if TEMPO_PREFERRED_MIN_BPM <= c.bpm <= TEMPO_PREFERRED_MAX_BPM]
+    if preferred:
+        ties = preferred
+    chosen = min(ties, key=lambda c: (abs(c.bpm - 100.0), -c.quality, c.bpm))
+    confidence = float(np.clip(chosen.autocorr, 0.0, 1.0))
+    low = confidence < _TEMPO_LOW_CONFIDENCE_THRESHOLD
+    alternates = tuple(
+        c.bpm for c in sorted(deduped, key=lambda c: (-c.quality, c.bpm)) if c is not chosen
+    )
+    return TempoEstimate(
+        tempo_bpm=float(chosen.bpm),
+        bar_phase_s=_bar_phase_s(times, env, float(chosen.bpm)),
+        unit_bars=LOW_CONFIDENCE_UNIT_BARS if low else UNIT_BARS,
+        tempo_confidence=confidence,
+        low_confidence=low,
+        tempo_alternates_bpm=alternates,
+    )
+
+
+def refine_tempo(
+    flux: TempoEstimate,
+    notes: "Iterable[NoteEvent] | Transcription",
+    *,
+    duration_s: float | None = None,
+) -> RefinedTempo:
+    """Refine an A4 flux tempo with BP note onsets (A4b, issue #20).
+
+    ``flux`` is the A4 estimate for the chosen segment; ``notes`` are
+    that segment's segment-local BP notes (a
+    :class:`~musso.transcription.Transcription` or an iterable of its
+    ``NoteEvent``s). ``duration_s`` is the segment span; it defaults to
+    the last onset.
+
+    Rule (DESIGN A4b): derive a notes tempo from the onset train
+    (autocorr + A4's octave folding). Notes within 2 % of flux agree --
+    the flux estimate (phase included) is kept. Notes that disagree
+    replace flux only with stronger periodicity (notes autocorr
+    confidence above flux's ``tempo_confidence``); the winner's phase
+    is then the note-onset folded bar phase and its unit follows A4's
+    confidence rule. No notes / no notes periodicity keeps flux. The
+    input estimate is never mutated; both estimates and the winning
+    ``source`` (``"flux"`` | ``"notes"``) are returned, and a
+    replacement is logged.
+    """
+    times, env, duration = _note_onsets(notes, duration_s)
+    notes_estimate = _notes_tempo_estimate(times, env, duration) if times.size else None
+    if notes_estimate is None:
+        return RefinedTempo(estimate=flux, source="flux", flux_estimate=flux, notes_estimate=None)
+    agree = abs(notes_estimate.tempo_bpm - flux.tempo_bpm) <= _REFINE_AGREE_REL * flux.tempo_bpm
+    if agree or notes_estimate.tempo_confidence <= flux.tempo_confidence:
+        return RefinedTempo(
+            estimate=flux, source="flux", flux_estimate=flux, notes_estimate=notes_estimate
+        )
+    logger.info(
+        "tempo refinement: note onsets %.2f bpm (confidence %.3f) disagree with "
+        "flux %.2f bpm (confidence %.3f); using notes",
+        notes_estimate.tempo_bpm,
+        notes_estimate.tempo_confidence,
+        flux.tempo_bpm,
+        flux.tempo_confidence,
+    )
+    return RefinedTempo(
+        estimate=notes_estimate,
+        source="notes",
+        flux_estimate=flux,
+        notes_estimate=notes_estimate,
+    )
+
+
+def store_refined_tempo(segment: "Segment", refined: RefinedTempo) -> "Segment":
+    """Write a refined tempo onto a sidecar segment record (in place).
+
+    Stores the winning estimate in the A4 segment fields
+    (``tempo_bpm`` ... ``tempo_alternates_bpm``) plus A4b provenance:
+    ``tempo_source`` (``"flux"`` | ``"notes"``) and both candidate
+    tempi, ``flux_tempo_bpm`` / ``notes_tempo_bpm`` (the latter
+    ``None`` when no notes estimate existed). Returns the segment.
+    """
+    estimate = refined.estimate
+    segment.tempo_bpm = estimate.tempo_bpm
+    segment.bar_phase_s = estimate.bar_phase_s
+    segment.unit_bars = estimate.unit_bars
+    segment.tempo_confidence = estimate.tempo_confidence
+    segment.tempo_alternates_bpm = list(estimate.tempo_alternates_bpm)
+    segment.tempo_source = refined.source
+    segment.flux_tempo_bpm = refined.flux_estimate.tempo_bpm
+    segment.notes_tempo_bpm = (
+        refined.notes_estimate.tempo_bpm if refined.notes_estimate is not None else None
+    )
+    return segment

@@ -38,6 +38,9 @@ DESIGN appendix together):
     segments.unit_bars  A4 (#18)        analysis
     segments.tempo_confidence A4 (#18)  analysis
     segments.tempo_alternates_bpm A4 (#18) analysis
+    segments.tempo_source A4b (#20)     analysis
+    segments.flux_tempo_bpm A4b (#20)   analysis
+    segments.notes_tempo_bpm A4b (#20)  analysis
     chosen              R1 (#42)        core
 
 ``stage_versions`` itself is the registered field; its subkeys are
@@ -74,6 +77,13 @@ fallback is 100 bpm / 4 bars / low confidence), ``tempo_confidence``
 is in ``[0, 1]`` and ``tempo_alternates_bpm`` lists octave-alternate
 tempi. All ``None`` / ``[]`` when not yet computed (old files without
 the keys load as ``None`` / ``[]``).
+``segments.tempo_source`` / ``flux_tempo_bpm`` / ``notes_tempo_bpm``
+(registered by A4b/#20): refinement provenance written by
+:func:`musso.analysis.store_refined_tempo` -- which estimate won
+(``"flux"`` = A4 flux, ``"notes"`` = note-onset refinement replacing
+tempo/unit/phase) and both candidate tempi (``notes_tempo_bpm`` is
+``None`` when no notes estimate existed). All ``None`` when A4b has
+not run (old files without the keys load as ``None``).
 
 Segments are append-only records keyed, with the sidecar-level
 ``pcm_hash``, by ``(pcm_hash, start_s, end_s, source)``: a future GUI's
@@ -142,6 +152,7 @@ _SIDECAR_FIELDS = frozenset(
     }
 )
 _TONIC_MODES = frozenset({"major", "minor"})
+_TEMPO_SOURCES = frozenset({"flux", "notes"})
 _SEGMENT_FIELDS = frozenset(
     {
         "start_s",
@@ -155,6 +166,9 @@ _SEGMENT_FIELDS = frozenset(
         "unit_bars",
         "tempo_confidence",
         "tempo_alternates_bpm",
+        "tempo_source",
+        "flux_tempo_bpm",
+        "notes_tempo_bpm",
     }
 )
 
@@ -182,6 +196,9 @@ FIELD_REGISTRY: dict[str, tuple[str, str]] = {
     "segments.unit_bars": ("A4 (#18)", "analysis"),
     "segments.tempo_confidence": ("A4 (#18)", "analysis"),
     "segments.tempo_alternates_bpm": ("A4 (#18)", "analysis"),
+    "segments.tempo_source": ("A4b (#20)", "analysis"),
+    "segments.flux_tempo_bpm": ("A4b (#20)", "analysis"),
+    "segments.notes_tempo_bpm": ("A4b (#20)", "analysis"),
     "chosen": ("R1 (#42)", "core"),
 }
 
@@ -292,6 +309,10 @@ class Segment:
     unit_bars: int | None = None
     tempo_confidence: float | None = None
     tempo_alternates_bpm: list[float] = field(default_factory=_empty_tempos)
+    # A4b (#20) refinement provenance; None until refinement ran.
+    tempo_source: str | None = None
+    flux_tempo_bpm: float | None = None
+    notes_tempo_bpm: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -306,6 +327,9 @@ class Segment:
             "unit_bars": self.unit_bars,
             "tempo_confidence": self.tempo_confidence,
             "tempo_alternates_bpm": list(self.tempo_alternates_bpm),
+            "tempo_source": self.tempo_source,
+            "flux_tempo_bpm": self.flux_tempo_bpm,
+            "notes_tempo_bpm": self.notes_tempo_bpm,
         }
 
 
@@ -626,6 +650,21 @@ class Sidecar:
                 alt_path = f"{base}.tempo_alternates_bpm[{alt_index}]"
                 if _check_number(alt_value, alt_path) <= 0.0:
                     raise _fail(alt_path, "alternate tempo must be positive")
+            if segment_obj.tempo_source is not None:
+                source_text = _check_str(segment_obj.tempo_source, f"{base}.tempo_source")
+                if source_text not in _TEMPO_SOURCES:
+                    raise _fail(
+                        f"{base}.tempo_source",
+                        f"tempo_source must be 'flux' or 'notes', got {source_text!r}",
+                    )
+            for tempo_name, tempo_value in (
+                ("flux_tempo_bpm", segment_obj.flux_tempo_bpm),
+                ("notes_tempo_bpm", segment_obj.notes_tempo_bpm),
+            ):
+                if tempo_value is not None:
+                    checked = _check_number(tempo_value, f"{base}.{tempo_name}")
+                    if checked <= 0.0:
+                        raise _fail(f"{base}.{tempo_name}", f"{tempo_name} must be positive")
 
         chosen: object = cast(object, self.chosen)
         if not isinstance(chosen, dict):
@@ -799,6 +838,24 @@ class Sidecar:
                 if checked_alt <= 0.0:
                     raise _fail(alt_path, "alternate tempo must be positive")
                 alternates_value.append(checked_alt)
+            tempo_source_raw: object = seg_map.get("tempo_source")
+            tempo_source_value: str | None = None
+            if tempo_source_raw is not None:
+                tempo_source_value = _check_str(tempo_source_raw, f"{base}.tempo_source")
+                if tempo_source_value not in _TEMPO_SOURCES:
+                    raise _fail(
+                        f"{base}.tempo_source",
+                        f"tempo_source must be 'flux' or 'notes', got {tempo_source_value!r}",
+                    )
+            candidate_tempos: dict[str, float | None] = {}
+            for tempo_name in ("flux_tempo_bpm", "notes_tempo_bpm"):
+                tempo_raw: object = seg_map.get(tempo_name)
+                tempo_candidate: float | None = None
+                if tempo_raw is not None:
+                    tempo_candidate = _check_number(tempo_raw, f"{base}.{tempo_name}")
+                    if tempo_candidate <= 0.0:
+                        raise _fail(f"{base}.{tempo_name}", f"{tempo_name} must be positive")
+                candidate_tempos[tempo_name] = tempo_candidate
             segments.append(
                 Segment(
                     start_s=_check_number(seg_map["start_s"], f"{base}.start_s"),
@@ -812,6 +869,9 @@ class Sidecar:
                     unit_bars=unit_value,
                     tempo_confidence=confidence_value,
                     tempo_alternates_bpm=alternates_value,
+                    tempo_source=tempo_source_value,
+                    flux_tempo_bpm=candidate_tempos["flux_tempo_bpm"],
+                    notes_tempo_bpm=candidate_tempos["notes_tempo_bpm"],
                 )
             )
 
