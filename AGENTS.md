@@ -1,5 +1,31 @@
 # AGENTS.md
 
+## Project
+Musso: Python CLI that turns favorite tracks into ambient retro loops. Python 3.12+, `uv`, ffmpeg (system).
+Work is tracked as GitHub issues; issue #1 holds the development plan, protocol, invariants and glossary. Read it first.
+
+## Commands
+- Setup: `uv sync`
+- Test: `uv run pytest`
+- Lint: `uv run ruff check .` / format check: `uv run ruff format --check .`
+- Types: `uv run pyright`
+- All four must pass before a PR (CI runs the same).
+
+## Layout
+- `src/musso/`: package. `tests/`: pytest. Spec: `docs/DESIGN.md` (once it exists).
+
+## Issue workflow
+- One issue → one branch (`<issue-number>-<slug>`) → one PR whose body has `Closes #N`.
+- Implement only the issue's Scope. Out-of-scope work belongs to other issues.
+- Check every Acceptance item and paste evidence in the PR. Blocked? Comment evidence on the issue, stop.
+- Pick an issue labelled `agent-ready` whose `Depends` issues are all closed.
+
+## Guardrails
+- Never commit audio (`*.wav`, `*.flac`, `*.mp3`) or model weights, except the pinned model path in `.gitignore`.
+- New runtime dependency needs its own issue first.
+- Do not edit `.github/` or this file unless the issue says so.
+- Never push to `main`; never force-push.
+
 ## Git Workflow & Commits (Conventional Commits 1.0.0)
 - Create small, atomic commits—one logical change per commit. Never bundle unrelated fixes and features.
 - Format authored, non-merge commit messages strictly per Conventional Commits 1.0.0 (`https://www.conventionalcommits.org/en/v1.0.0/`):
@@ -12,5 +38,5 @@
 - Never amend, rebase, or rewrite already-pushed commits unless explicitly asked; inspect the diff before committing.
 - Do NOT add default tool marketing footers (e.g., `Generated with...`) to commit messages unless configured in git hooks.
 - Do not add commit hooks or commitlint unless explicitly asked.
-- Commit and push only when explicitly asked.
+- Commit and push only when explicitly asked. Being assigned an issue counts as asking: commit and push its branch and open a PR.
 
