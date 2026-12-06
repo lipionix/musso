@@ -18,6 +18,13 @@ Maintenance (manual, per version — no release automation yet):
 
 ## [Unreleased]
 
+### Added
+
+- `SegmentSchedule` interface I1 (#29): frozen `SegmentSchedule` and nested
+  dataclasses (`Segment`, `Key`, `Tempo`, `Slot`, `Gains`, `Overrides`,
+  `Journal`/`TrackAdded`) with field-path validation and `derive_seed`
+  (`splitmix64` with `NS=0x4D5553534F31`) in `schedule.py`.
+
 ## [0.3.0] - 2026-12-06
 
 Phase 3: Transcription (milestone v0.3.0, issues #23–#28). #23–#25, #27
