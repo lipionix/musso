@@ -38,6 +38,11 @@ DESIGN appendix together):
     segments.unit_bars  A4 (#18)        analysis
     segments.tempo_confidence A4 (#18)  analysis
     segments.tempo_alternates_bpm A4 (#18) analysis
+    segments.pc_hist    A5 (#19)        segment_stats
+    segments.bass_root_hints A5 (#19)   segment_stats
+    segments.bassline   A5 (#19)        segment_stats
+    segments.slot_weights A5 (#19)      segment_stats
+    segments.slot_energy A5 (#19)       segment_stats
     chosen              R1 (#42)        core
 
 ``stage_versions`` itself is the registered field; its subkeys are
@@ -74,6 +79,15 @@ fallback is 100 bpm / 4 bars / low confidence), ``tempo_confidence``
 is in ``[0, 1]`` and ``tempo_alternates_bpm`` lists octave-alternate
 tempi. All ``None`` / ``[]`` when not yet computed (old files without
 the keys load as ``None`` / ``[]``).
+``segments.pc_hist`` / ``bass_root_hints`` / ``bassline`` /
+``slot_weights`` / ``slot_energy`` (registered by A5/#19,
+``segment_stats`` stage): segment-local stats from
+:func:`musso.analysis.segment_stats` — tuning-shifted PC histogram
+(12 values), per-half-bar bass-root PC hints (``null`` when silent;
+R1 merges these into bar slots), extracted bassline
+``[[start_s, duration_s, midi], ...]``, and per-bar-slot
+change-strength weights / mean posteriorgram energy. All ``None``
+when not yet computed (old files without the keys load as ``None``).
 
 Segments are append-only records keyed, with the sidecar-level
 ``pcm_hash``, by ``(pcm_hash, start_s, end_s, source)``: a future GUI's
@@ -155,6 +169,11 @@ _SEGMENT_FIELDS = frozenset(
         "unit_bars",
         "tempo_confidence",
         "tempo_alternates_bpm",
+        "pc_hist",
+        "bass_root_hints",
+        "bassline",
+        "slot_weights",
+        "slot_energy",
     }
 )
 
@@ -182,6 +201,11 @@ FIELD_REGISTRY: dict[str, tuple[str, str]] = {
     "segments.unit_bars": ("A4 (#18)", "analysis"),
     "segments.tempo_confidence": ("A4 (#18)", "analysis"),
     "segments.tempo_alternates_bpm": ("A4 (#18)", "analysis"),
+    "segments.pc_hist": ("A5 (#19)", "segment_stats"),
+    "segments.bass_root_hints": ("A5 (#19)", "segment_stats"),
+    "segments.bassline": ("A5 (#19)", "segment_stats"),
+    "segments.slot_weights": ("A5 (#19)", "segment_stats"),
+    "segments.slot_energy": ("A5 (#19)", "segment_stats"),
     "chosen": ("R1 (#42)", "core"),
 }
 
@@ -243,6 +267,66 @@ def _check_correlation(value: object, path: str) -> float:
     return correlation
 
 
+def _check_nonneg_float_list(value: object, path: str) -> list[float]:
+    if not isinstance(value, (list, tuple)):
+        raise _fail(path, f"expected list, got {type(value).__name__}")
+    items = cast("tuple[object, ...] | list[object]", value)
+    out: list[float] = []
+    for index, item in enumerate(items):
+        checked = _check_number(item, f"{path}[{index}]")
+        if checked < 0.0:
+            raise _fail(f"{path}[{index}]", "negative value")
+        out.append(checked)
+    return out
+
+
+def _check_pc_hist(value: object, path: str) -> list[float]:
+    checked = _check_nonneg_float_list(value, path)
+    if len(checked) != 12:
+        raise _fail(path, f"pc_hist must have 12 values, got {len(checked)}")
+    return checked
+
+
+def _check_bass_hints(value: object, path: str) -> list[int | None]:
+    if not isinstance(value, (list, tuple)):
+        raise _fail(path, f"expected list, got {type(value).__name__}")
+    items = cast("tuple[object, ...] | list[object]", value)
+    out: list[int | None] = []
+    for index, item in enumerate(items):
+        if item is None:
+            out.append(None)
+            continue
+        out.append(_check_tonic_pc(item, f"{path}[{index}]"))
+    return out
+
+
+def _check_bassline(value: object, path: str) -> list[list[float | int]]:
+    if not isinstance(value, (list, tuple)):
+        raise _fail(path, f"expected list, got {type(value).__name__}")
+    rows = cast("tuple[object, ...] | list[object]", value)
+    out: list[list[float | int]] = []
+    for index, row in enumerate(rows):
+        row_path = f"{path}[{index}]"
+        if not isinstance(row, (list, tuple)):
+            raise _fail(row_path, "expected [start_s, duration_s, midi] triple")
+        triple = cast("tuple[object, ...] | list[object]", row)
+        if len(triple) != 3:
+            raise _fail(row_path, "expected [start_s, duration_s, midi] triple")
+        start = _check_number(triple[0], f"{row_path}[0]")
+        duration = _check_number(triple[1], f"{row_path}[1]")
+        midi_obj: object = triple[2]
+        if isinstance(midi_obj, bool) or not isinstance(midi_obj, int):
+            raise _fail(f"{row_path}[2]", f"expected int midi, got {type(midi_obj).__name__}")
+        if start < 0.0:
+            raise _fail(f"{row_path}[0]", "negative start_s")
+        if duration <= 0.0:
+            raise _fail(f"{row_path}[1]", "duration_s must be positive")
+        if not 0 <= midi_obj <= 127:
+            raise _fail(f"{row_path}[2]", "midi out of range 0..127")
+        out.append([start, duration, midi_obj])
+    return out
+
+
 def _check_json_value(value: object, path: str) -> None:
     if value is None or isinstance(value, (str, bool, int)):
         return
@@ -292,6 +376,12 @@ class Segment:
     unit_bars: int | None = None
     tempo_confidence: float | None = None
     tempo_alternates_bpm: list[float] = field(default_factory=_empty_tempos)
+    # A5 (#19) segment stats; None until computed.
+    pc_hist: list[float] | None = None
+    bass_root_hints: list[int | None] | None = None
+    bassline: list[list[float | int]] | None = None
+    slot_weights: list[float] | None = None
+    slot_energy: list[float] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -306,6 +396,15 @@ class Segment:
             "unit_bars": self.unit_bars,
             "tempo_confidence": self.tempo_confidence,
             "tempo_alternates_bpm": list(self.tempo_alternates_bpm),
+            "pc_hist": list(self.pc_hist) if self.pc_hist is not None else None,
+            "bass_root_hints": (
+                list(self.bass_root_hints) if self.bass_root_hints is not None else None
+            ),
+            "bassline": (
+                [list(row) for row in self.bassline] if self.bassline is not None else None
+            ),
+            "slot_weights": (list(self.slot_weights) if self.slot_weights is not None else None),
+            "slot_energy": list(self.slot_energy) if self.slot_energy is not None else None,
         }
 
 
@@ -626,6 +725,16 @@ class Sidecar:
                 alt_path = f"{base}.tempo_alternates_bpm[{alt_index}]"
                 if _check_number(alt_value, alt_path) <= 0.0:
                     raise _fail(alt_path, "alternate tempo must be positive")
+            if segment_obj.pc_hist is not None:
+                _check_pc_hist(segment_obj.pc_hist, f"{base}.pc_hist")
+            if segment_obj.bass_root_hints is not None:
+                _check_bass_hints(segment_obj.bass_root_hints, f"{base}.bass_root_hints")
+            if segment_obj.bassline is not None:
+                _check_bassline(segment_obj.bassline, f"{base}.bassline")
+            if segment_obj.slot_weights is not None:
+                _check_nonneg_float_list(segment_obj.slot_weights, f"{base}.slot_weights")
+            if segment_obj.slot_energy is not None:
+                _check_nonneg_float_list(segment_obj.slot_energy, f"{base}.slot_energy")
 
         chosen: object = cast(object, self.chosen)
         if not isinstance(chosen, dict):
@@ -799,6 +908,34 @@ class Sidecar:
                 if checked_alt <= 0.0:
                     raise _fail(alt_path, "alternate tempo must be positive")
                 alternates_value.append(checked_alt)
+            pc_hist_raw: object = seg_map.get("pc_hist")
+            pc_hist_value: list[float] | None = (
+                _check_pc_hist(pc_hist_raw, f"{base}.pc_hist") if pc_hist_raw is not None else None
+            )
+            hints_raw: object = seg_map.get("bass_root_hints")
+            hints_value: list[int | None] | None = (
+                _check_bass_hints(hints_raw, f"{base}.bass_root_hints")
+                if hints_raw is not None
+                else None
+            )
+            bassline_raw: object = seg_map.get("bassline")
+            bassline_value: list[list[float | int]] | None = (
+                _check_bassline(bassline_raw, f"{base}.bassline")
+                if bassline_raw is not None
+                else None
+            )
+            weights_raw: object = seg_map.get("slot_weights")
+            weights_value: list[float] | None = (
+                _check_nonneg_float_list(weights_raw, f"{base}.slot_weights")
+                if weights_raw is not None
+                else None
+            )
+            energy_raw: object = seg_map.get("slot_energy")
+            energy_value: list[float] | None = (
+                _check_nonneg_float_list(energy_raw, f"{base}.slot_energy")
+                if energy_raw is not None
+                else None
+            )
             segments.append(
                 Segment(
                     start_s=_check_number(seg_map["start_s"], f"{base}.start_s"),
@@ -812,6 +949,11 @@ class Sidecar:
                     unit_bars=unit_value,
                     tempo_confidence=confidence_value,
                     tempo_alternates_bpm=alternates_value,
+                    pc_hist=pc_hist_value,
+                    bass_root_hints=hints_value,
+                    bassline=bassline_value,
+                    slot_weights=weights_value,
+                    slot_energy=energy_value,
                 )
             )
 
