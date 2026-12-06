@@ -17,3 +17,10 @@ dist/
 *.mp3
 *.onnx
 !src/musso/models/nmp.onnx
+
+# Spike scratch outputs (spike code in tools/spikes/ is committed, outputs are not)
+tools/spikes/output/
+tools/spikes/*.wav
+tools/spikes/*.flac
+tools/spikes/*.mp3
+tools/spikes/*.onnx
