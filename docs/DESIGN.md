@@ -715,4 +715,7 @@ user-appended segment records use `segments.source` with `source="user"`.
 | segments.unit_bars | A4 (#18) | analysis |
 | segments.tempo_confidence | A4 (#18) | analysis |
 | segments.tempo_alternates_bpm | A4 (#18) | analysis |
+| segments.tempo_source | A4b (#20) | analysis |
+| segments.flux_tempo_bpm | A4b (#20) | analysis |
+| segments.notes_tempo_bpm | A4b (#20) | analysis |
 | chosen | R1 (#42) | core |
