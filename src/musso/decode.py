@@ -14,18 +14,18 @@ analysis windows only, not here.
 
 Peaks: per-20 ms-bucket ``(min, max)`` from the same PCM, returned as a
 ``float32`` array of shape ``(ceil(len(pcm) / PEAK_BUCKET_SAMPLES), 2)``
-(≈ duration × 50 rows). F4 (#12) stores them inline in the sidecar
-``peaks`` field.
+(≈ duration × 50 rows). Stored inline in the sidecar ``peaks`` field
+(F4, #12).
 
-Cache (interim layout, owned later by ``cache.py`` in #12/F4 — #13
-refines it): ``decode_once`` stats the file and consults an index file
-``decode-index.json`` in the cache dir mapping
-``(abspath, size, mtime_ns) -> pcm_hash`` (+ probed duration). On an
-index hit whose PCM cache file ``by-pcm-hash/<pcm_hash>.f32le`` exists
-and verifies against the indexed hash, ffprobe+ffmpeg are skipped
-entirely and the PCM comes from the cache file. On a miss (or a missing
-or mismatching PCM cache file) the file is decoded, then both the PCM
-cache file and the index are populated. Cache dir resolution:
+Cache (interim index layout, refined by #13/F4b): ``decode_once`` stats
+the file and consults an index file ``decode-index.json`` in the cache
+dir mapping ``(abspath, size, mtime_ns) -> pcm_hash`` (+ probed
+duration). On an index hit whose PCM cache file
+``by-pcm-hash/<pcm_hash>.f32le`` exists and verifies against the indexed
+hash, ffprobe+ffmpeg are skipped entirely and the PCM comes from the
+cache file. On a miss (or a missing or mismatching PCM cache file) the
+file is decoded, then both the PCM cache file and the index are
+populated. Cache dir resolution is owned by :mod:`musso.cache`:
 ``MUSSO_CACHE_DIR`` override, else ``$XDG_CACHE_HOME/musso``, else
 ``~/.cache/musso``.
 """
@@ -41,6 +41,8 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 import numpy as np
+
+from musso.cache import cache_dir
 
 __all__ = [
     "MIN_DURATION_S",
@@ -103,15 +105,10 @@ class _IndexEntry(TypedDict):
 
 
 def resolve_cache_dir() -> Path:
-    """Cache dir: ``MUSSO_CACHE_DIR``, else ``$XDG_CACHE_HOME/musso``,
-    else ``~/.cache/musso``. Interim: ownership moves to cache.py in #12."""
-    override = os.environ.get("MUSSO_CACHE_DIR", "")
-    if override:
-        return Path(override).expanduser()
-    xdg = os.environ.get("XDG_CACHE_HOME", "")
-    if xdg:
-        return Path(xdg).expanduser() / "musso"
-    return Path.home() / ".cache" / "musso"
+    """Cache dir, delegated to :func:`musso.cache.cache_dir` (the single
+    resolver since F4/#12): ``MUSSO_CACHE_DIR``, else
+    ``$XDG_CACHE_HOME/musso``, else ``~/.cache/musso``."""
+    return cache_dir()
 
 
 def compute_peaks(pcm: np.ndarray) -> np.ndarray:
