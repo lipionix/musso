@@ -1346,3 +1346,477 @@ def estimate_tempo_from_pcm(
     lo = int(round(start * SAMPLE_RATE))
     hi = int(round(end * SAMPLE_RATE))
     return estimate_tempo(analyze_coarse(samples[lo:hi]))
+
+
+# --- A5: segment stats from BP posteriorgram (issue #19) -------------------
+# Appended after A4; A1-A4 above are unchanged. A5 consumes T2.2's
+# Transcription (contour posteriorgram, 3 bins/semitone x 88 semitones
+# from MIDI 21 / 27.5 Hz at 86 fps; note list) on ONE chosen segment
+# plus A4's bar grid (segment-local) and A3's tuning/tonic. It emits
+# half-bar bass-root hints only: R1 (#42) owns merging half-bars into
+# bar slots, so no final slots are produced here. Grid indexing: half-
+# bar (and bar) intervals are phase-aligned to ``bar_phase_s``; the
+# first interval is the one containing t=0 and may start before 0.
+# Its start is reconstructable from tempo+phase. Slot weights are the
+# PC change-strength at each bar boundary (first slot: 0.0, no prior
+# half-bar inside the segment); slot energy is the mean per-frame
+# posteriorgram maximum inside the slot. Calibrations are starters
+# (DESIGN A5 appendix; V2/V6 own tuning).
+
+if TYPE_CHECKING:  # noqa: E402
+    from musso.sidecar import Segment, Sidecar  # noqa: E402
+    from musso.transcription import NoteEvent, Transcription  # noqa: E402
+
+__all__ += [
+    "BASS_LINE_MIN_BARS",
+    "BASS_SALIENCE_REL_THRESHOLD",
+    "BASS_TRANSITION_DIATONIC",
+    "BASS_TRANSITION_OTHER",
+    "BASS_TRANSITION_SAME",
+    "CHROMATIC_OVERRIDE_MARGIN",
+    "PRESET_ANDALUSIAN_OFFSETS",
+    "PRESET_MAJOR_OFFSETS",
+    "PRESET_MINOR_OFFSETS",
+    "SEGMENT_STATS_BINS_PER_SEMITONE",
+    "SEGMENT_STATS_POSTERIORGRAM_BINS",
+    "SegmentStats",
+    "bass_transition_weight",
+    "posteriorgram_pc_histogram",
+    "segment_stats",
+    "shift_posteriorgram",
+    "smooth_bass_roots",
+    "store_segment_stats",
+]
+
+# Starter calibrations (DESIGN appendix A5/A6; P0.8 owns, V2/V6 calibrate).
+BASS_TRANSITION_SAME = 0.6
+BASS_TRANSITION_DIATONIC = 0.3
+BASS_TRANSITION_OTHER = 0.1
+CHROMATIC_OVERRIDE_MARGIN = 0.15
+BASS_SALIENCE_REL_THRESHOLD = 0.5
+BASS_LINE_MIN_BARS = 0.5
+
+# BP contour-head geometry (mirrors musso.transcription constants,
+# wheel-derived; duplicated here so analysis stays import-light).
+SEGMENT_STATS_POSTERIORGRAM_BINS = 264
+SEGMENT_STATS_BINS_PER_SEMITONE = 3
+_BP_BASE_MIDI = 21
+_BP_FPS = 86.0
+_BP_NOTE_BINS = SEGMENT_STATS_POSTERIORGRAM_BINS // SEGMENT_STATS_BINS_PER_SEMITONE
+# Interval max mean salience below this counts as silent (hint None).
+_BASS_SILENCE_SALIENCE = 0.05
+_VITERBI_EMISSION_EPS = 0.01
+
+# Preset progressions as semitone offsets from the tonic PC, cyclic
+# (DESIGN A5): minor [1,6,3,7], major [6,4,1,5], Andalusian
+# [1,b7,b6,5] in scale degrees.
+PRESET_MINOR_OFFSETS: tuple[int, ...] = (0, 8, 3, 10)
+PRESET_MAJOR_OFFSETS: tuple[int, ...] = (9, 5, 0, 7)
+PRESET_ANDALUSIAN_OFFSETS: tuple[int, ...] = (0, 10, 8, 7)
+_MAJOR_SCALE_OFFSETS: tuple[int, ...] = (0, 2, 4, 5, 7, 9, 11)
+_MINOR_SCALE_OFFSETS: tuple[int, ...] = (0, 2, 3, 5, 7, 8, 10)
+# Semitone index -> pitch class (bin 0 = MIDI 21).
+_NOTE_PC = np.asarray([(_BP_BASE_MIDI + i) % 12 for i in range(_BP_NOTE_BINS)])
+
+
+@dataclass(frozen=True)
+class SegmentStats:
+    """A5 stats for one segment (segment-local times, seconds).
+
+    ``pc_hist`` is the tuning-shifted posteriorgram PC histogram
+    (12,). ``bass_root_hints`` holds one PC (0-11) or ``None``
+    (silent) per phase-aligned half-bar interval, first interval
+    containing t=0. ``bassline`` holds ``(start_s, duration_s, midi)``
+    per selected slot, or ``None`` when no note qualifies.
+    ``slot_weights``/``slot_energy`` are per phase-aligned bar slot
+    (first slot contains t=0; boundaries reconstructable from the
+    A4 grid). ``tonic_pc``/``mode`` are the segment-local KS estimate;
+    ``key_disagreement`` flags it against the whole-track A3 tonic
+    (flag only — the A3 tonic stays the transition prior).
+    """
+
+    pc_hist: np.ndarray
+    bass_root_hints: tuple[int | None, ...]
+    bassline: tuple[tuple[float, float, int], ...] | None
+    slot_weights: tuple[float, ...]
+    slot_energy: tuple[float, ...]
+    tonic_pc: int | None
+    mode: str | None
+    key_disagreement: bool
+    tuning_cents: float
+
+
+def _check_posteriorgram(posteriorgram: object) -> np.ndarray:
+    pg = np.asarray(posteriorgram, dtype=np.float64)
+    if pg.ndim != 2 or pg.shape[1] != SEGMENT_STATS_POSTERIORGRAM_BINS:
+        raise ValueError(
+            f"posteriorgram must have shape (frames, {SEGMENT_STATS_POSTERIORGRAM_BINS}), "
+            f"got {pg.shape}"
+        )
+    if not np.all(np.isfinite(pg)):
+        raise ValueError("posteriorgram contains non-finite values")
+    if pg.size and float(np.min(pg)) < 0.0:
+        raise ValueError("posteriorgram contains negative values")
+    return pg
+
+
+def shift_posteriorgram(posteriorgram: np.ndarray, tuning_cents: float) -> np.ndarray:
+    """Shift posteriorgram bins by ``-tuning_cents`` (linear splat).
+
+    A3's ``tuning_cents`` is how sharp the audio is, so mass moves
+    down by ``3 * tuning_cents / 100`` bins (3 bins/semitone). Mass
+    splatted outside ``[0, 264)`` is dropped. Zero tuning returns a
+    float64 copy.
+    """
+    pg = _check_posteriorgram(posteriorgram)
+    tuning = float(tuning_cents)
+    if not math.isfinite(tuning):
+        raise ValueError(f"tuning_cents must be finite, got {tuning_cents!r}")
+    if tuning == 0.0 or pg.shape[0] == 0:
+        return pg.copy()
+    shift = -SEGMENT_STATS_BINS_PER_SEMITONE * tuning / 100.0
+    out = np.zeros_like(pg)
+    positions = np.arange(SEGMENT_STATS_POSTERIORGRAM_BINS, dtype=np.float64) + shift
+    lo = np.floor(positions).astype(np.int64)
+    frac = positions - lo
+    for index in range(SEGMENT_STATS_POSTERIORGRAM_BINS):
+        column = pg[:, index]
+        if 0 <= lo[index] < SEGMENT_STATS_POSTERIORGRAM_BINS:
+            out[:, lo[index]] += column * (1.0 - frac[index])
+        if 0 <= lo[index] + 1 < SEGMENT_STATS_POSTERIORGRAM_BINS:
+            out[:, lo[index] + 1] += column * frac[index]
+    return out
+
+
+def _fold_to_notes(pg: np.ndarray) -> np.ndarray:
+    """(frames, 264) -> (frames, 88) note salience (sum sub-bins)."""
+    if pg.shape[0] == 0:
+        return np.zeros((0, _BP_NOTE_BINS), dtype=np.float64)
+    return pg.reshape(pg.shape[0], _BP_NOTE_BINS, SEGMENT_STATS_BINS_PER_SEMITONE).sum(axis=2)
+
+
+def _fold_to_pc_frames(pg: np.ndarray) -> np.ndarray:
+    """(frames, 264) -> (frames, 12) PC mass per frame."""
+    notes = _fold_to_notes(pg)
+    if notes.shape[0] == 0:
+        return np.zeros((0, 12), dtype=np.float64)
+    out = np.zeros((notes.shape[0], 12), dtype=np.float64)
+    for pc in range(12):
+        out[:, pc] = notes[:, _NOTE_PC == pc].sum(axis=1)
+    return out
+
+
+def posteriorgram_pc_histogram(posteriorgram: np.ndarray, tuning_cents: float = 0.0) -> np.ndarray:
+    """Tuning-shifted (12,) PC histogram of a BP posteriorgram."""
+    shifted = shift_posteriorgram(posteriorgram, tuning_cents)
+    return _fold_to_pc_frames(shifted).sum(axis=0)
+
+
+def _preset_steps(tonic_pc: int, mode: str) -> tuple[tuple[int, int], ...]:
+    if mode == "major":
+        sequences = (PRESET_MAJOR_OFFSETS,)
+    else:
+        sequences = (PRESET_MINOR_OFFSETS, PRESET_ANDALUSIAN_OFFSETS)
+    steps: set[tuple[int, int]] = set()
+    for sequence in sequences:
+        pcs = tuple((tonic_pc + offset) % 12 for offset in sequence)
+        for index, pc in enumerate(pcs):
+            steps.add((pc, pcs[(index + 1) % len(pcs)]))
+    return tuple(sorted(steps))
+
+
+def bass_transition_weight(
+    prev_pc: int,
+    next_pc: int,
+    *,
+    tonic_pc: int | None = None,
+    mode: str | None = None,
+) -> float:
+    """Starter transition weight between consecutive half-bar roots.
+
+    Same root ``0.6``; ``0.3`` when the step follows a preset
+    progression (minor/major/Andalusian relative to the tonic) or is
+    a diatonic neighbour step in the tonic's scale; else ``0.1``.
+    Without a tonic/mode prior only same/other apply. The presets
+    bias transitions only — they never force a root (see the
+    chromatic override in :func:`smooth_bass_roots`).
+    """
+    for value, name in ((prev_pc, "prev_pc"), (next_pc, "next_pc")):
+        if type(value) is not int or not 0 <= value <= 11:
+            raise ValueError(f"{name} must be an int PC in 0..11, got {value!r}")
+    if prev_pc == next_pc:
+        return BASS_TRANSITION_SAME
+    if tonic_pc is not None and mode in ("major", "minor"):
+        if (prev_pc, next_pc) in _preset_steps(tonic_pc, mode):
+            return BASS_TRANSITION_DIATONIC
+        scale = _MAJOR_SCALE_OFFSETS if mode == "major" else _MINOR_SCALE_OFFSETS
+        degrees = {offset: index for index, offset in enumerate(scale)}
+        prev_off = (prev_pc - tonic_pc) % 12
+        next_off = (next_pc - tonic_pc) % 12
+        if prev_off in degrees and next_off in degrees:
+            if (degrees[next_off] - degrees[prev_off]) % len(scale) in (1, len(scale) - 1):
+                return BASS_TRANSITION_DIATONIC
+    return BASS_TRANSITION_OTHER
+
+
+def smooth_bass_roots(
+    salience: np.ndarray,
+    *,
+    tonic_pc: int | None = None,
+    mode: str | None = None,
+) -> tuple[int | None, ...]:
+    """Viterbi-smooth per-step PC bass salience ``(steps, 12)``.
+
+    Emission score is ``log(salience + eps)``; transitions use
+    :func:`bass_transition_weight`. Afterwards the chromatic
+    override applies per step: when the best-emission PC beats the
+    smoothed PC's emission by more than
+    ``CHROMATIC_OVERRIDE_MARGIN``, the data PC wins (presets never
+    straitjacket strong data). All-zero rows yield ``None``.
+    """
+    sal = np.asarray(salience, dtype=np.float64)
+    if sal.ndim != 2 or sal.shape[1] != 12:
+        raise ValueError(f"salience must have shape (steps, 12), got {sal.shape}")
+    if not np.all(np.isfinite(sal)):
+        raise ValueError("salience contains non-finite values")
+    if sal.size and float(np.min(sal)) < 0.0:
+        raise ValueError("salience contains negative values")
+    if sal.shape[0] == 0:
+        return ()
+    log_trans = np.log(
+        np.array(
+            [
+                [bass_transition_weight(p, n, tonic_pc=tonic_pc, mode=mode) for n in range(12)]
+                for p in range(12)
+            ],
+            dtype=np.float64,
+        )
+    )
+    log_emit = np.log(sal + _VITERBI_EMISSION_EPS)
+    scores = log_emit[0].copy()
+    backpointers: list[np.ndarray] = []
+    for step in range(1, sal.shape[0]):
+        candidates = scores[:, None] + log_trans
+        best_prev = np.argmax(candidates, axis=0)
+        backpointers.append(best_prev)
+        scores = log_emit[step] + candidates[best_prev, np.arange(12)]
+    path = [0] * sal.shape[0]
+    path[-1] = int(np.argmax(scores))
+    for step in range(sal.shape[0] - 1, 0, -1):
+        path[step - 1] = int(backpointers[step - 1][path[step]])
+    hints: list[int | None] = []
+    for step, pc in enumerate(path):
+        if float(np.max(sal[step])) <= 0.0:
+            hints.append(None)
+            continue
+        best_pc = int(np.argmax(sal[step]))
+        if float(sal[step, best_pc] - sal[step, pc]) > CHROMATIC_OVERRIDE_MARGIN:
+            pc = best_pc
+        hints.append(pc)
+    return tuple(hints)
+
+
+def _bass_emissions(note_salience: np.ndarray) -> np.ndarray:
+    """(12,) bass emissions from one half-bar's mean note salience (88,).
+
+    The lowest salient pitch (mean salience >= ``0.5 x`` interval max)
+    anchors the register: each PC's emission is the salience of its
+    lowest qualifying note, decayed by ``1 / (1 + semitones above the
+    lowest salient pitch)`` (starter) so chord tones above the bass
+    do not outvote the bass note. Silent intervals are all-zero.
+    """
+    emissions = np.zeros(12, dtype=np.float64)
+    peak = float(np.max(note_salience)) if note_salience.size else 0.0
+    if peak < _BASS_SILENCE_SALIENCE:
+        return emissions
+    threshold = BASS_SALIENCE_REL_THRESHOLD * peak
+    qualifying = np.flatnonzero(note_salience >= threshold)
+    lowest = int(qualifying[0])
+    for pc in range(12):
+        candidates = [int(i) for i in qualifying if _NOTE_PC[i] == pc]
+        if not candidates:
+            continue
+        first = candidates[0]
+        emissions[pc] = float(note_salience[first]) / (1.0 + (first - lowest))
+    return emissions
+
+
+def _segment_tonic_estimate(histogram: np.ndarray) -> TonicEstimate:
+    centred = histogram - float(np.mean(histogram))
+    if float(np.dot(centred, centred)) == 0.0:
+        return TonicEstimate(
+            tonic_pc=None,
+            mode=None,
+            top2=(),
+            margin=0.0,
+            pc_histogram=histogram,
+            correlations=np.zeros(24, dtype=np.float64),
+        )
+    correlations = _template_correlations(histogram)
+    order = np.argsort(-correlations, kind="stable")
+    top2 = tuple(
+        KeyCandidate(
+            tonic_pc=_KEY_TEMPLATES[int(index)][0],
+            mode=_KEY_TEMPLATES[int(index)][1],
+            correlation=float(correlations[int(index)]),
+        )
+        for index in order[:2]
+    )
+    return TonicEstimate(
+        tonic_pc=top2[0].tonic_pc,
+        mode=top2[0].mode,
+        top2=top2,
+        margin=float(top2[0].correlation - top2[1].correlation),
+        pc_histogram=histogram,
+        correlations=correlations,
+    )
+
+
+def _grid_starts(first_start: float, step_s: float, duration_s: float) -> list[float]:
+    starts: list[float] = []
+    start = first_start
+    while start < duration_s:
+        starts.append(float(start))
+        start += step_s
+    return starts
+
+
+def _extract_bassline(
+    notes: tuple["NoteEvent", ...], bar_starts: list[float], bar_s: float
+) -> tuple[tuple[float, float, int], ...] | None:
+    events: list[tuple[float, float, int, float]] = []
+    for note in notes:
+        start = float(note.start)
+        duration = float(note.duration)
+        if math.isfinite(start) and math.isfinite(duration) and duration > 0.0:
+            events.append((start, duration, int(note.midi), float(note.confidence)))
+    min_duration = BASS_LINE_MIN_BARS * bar_s
+    selected: list[tuple[float, float, int]] = []
+    seen: set[tuple[float, float, int]] = set()
+    for bar_start in bar_starts:
+        bar_end = bar_start + bar_s
+        candidates = [
+            event
+            for event in events
+            if event[1] >= min_duration
+            and min(event[0] + event[1], bar_end) - max(event[0], bar_start) >= min_duration
+        ]
+        if not candidates:
+            continue
+        candidates.sort(key=lambda e: (e[2], -e[3], e[0]))
+        chosen = (candidates[0][0], candidates[0][1], candidates[0][2])
+        if chosen not in seen:
+            seen.add(chosen)
+            selected.append(chosen)
+    selected.sort(key=lambda item: (item[0], item[2]))
+    return tuple(selected) if selected else None
+
+
+def segment_stats(
+    transcription: "Transcription",
+    tempo: TempoEstimate,
+    *,
+    tuning_cents: float | None = None,
+    tonic: TonicEstimate | None = None,
+    duration_s: float | None = None,
+) -> SegmentStats:
+    """A5 segment stats from a T2.2 transcription on one segment.
+
+    ``transcription`` and ``tempo`` are segment-local (tempo's
+    ``bar_phase_s`` relative to the segment start, as A4 emits for a
+    segment window). ``tuning_cents`` (A3) shifts the posteriorgram
+    before PC folding; ``None`` means no shift. Bass roots are the
+    lowest salient pitch per phase-aligned half-bar, Viterbi-smoothed
+    with the A3 whole-track tonic (else the segment-local estimate)
+    as transition-prior reference only; a segment-local tonic that
+    disagrees with A3 is flagged via ``key_disagreement``, never
+    silently substituted. ``duration_s`` defaults to
+    ``frames / 86``. Raises ``ValueError`` on bad shapes/grids.
+    """
+    pg = _check_posteriorgram(transcription.posteriorgram)
+    if not math.isfinite(tempo.tempo_bpm) or tempo.tempo_bpm <= 0.0:
+        raise ValueError(f"tempo_bpm must be positive, got {tempo.tempo_bpm!r}")
+    if not math.isfinite(tempo.bar_phase_s) or tempo.bar_phase_s < 0.0:
+        raise ValueError(f"bar_phase_s must be >= 0, got {tempo.bar_phase_s!r}")
+    applied_tuning = 0.0 if tuning_cents is None else float(tuning_cents)
+    if not math.isfinite(applied_tuning):
+        raise ValueError(f"tuning_cents must be finite, got {tuning_cents!r}")
+    duration = pg.shape[0] / _BP_FPS if duration_s is None else float(duration_s)
+    if not math.isfinite(duration) or duration < 0.0:
+        raise ValueError(f"duration_s must be >= 0, got {duration_s!r}")
+
+    shifted = shift_posteriorgram(pg, applied_tuning)
+    pc_frames = _fold_to_pc_frames(shifted)
+    pc_hist = pc_frames.sum(axis=0)
+    segment_tonic = _segment_tonic_estimate(pc_hist)
+    disagree = tonic is not None and key_disagreement(tonic, segment_tonic)
+    prior_pc = tonic.tonic_pc if tonic is not None else segment_tonic.tonic_pc
+    prior_mode = tonic.mode if tonic is not None else segment_tonic.mode
+
+    bar_s = 4.0 * 60.0 / tempo.tempo_bpm
+    half_s = bar_s / 2.0
+    phase = tempo.bar_phase_s
+    first_half = phase - math.ceil(phase / half_s) * half_s if phase > 0.0 else 0.0
+    first_bar = phase - math.ceil(phase / bar_s) * bar_s if phase > 0.0 else 0.0
+    half_starts = _grid_starts(first_half, half_s, duration)
+    bar_starts = _grid_starts(first_bar, bar_s, duration)
+    frame_times = np.arange(pg.shape[0], dtype=np.float64) / _BP_FPS
+    note_frames = _fold_to_notes(shifted)
+
+    emissions = np.zeros((len(half_starts), 12), dtype=np.float64)
+    half_pc_hist: list[np.ndarray] = []
+    for index, start in enumerate(half_starts):
+        mask = (frame_times >= start) & (frame_times < start + half_s)
+        if mask.any():
+            emissions[index] = _bass_emissions(note_frames[mask].mean(axis=0))
+            row = pc_frames[mask].sum(axis=0)
+        else:
+            row = np.zeros(12, dtype=np.float64)
+        total = float(row.sum())
+        half_pc_hist.append(row / total if total > 0.0 else row)
+    hints = smooth_bass_roots(emissions, tonic_pc=prior_pc, mode=prior_mode)
+
+    changes = [0.0]
+    for index in range(1, len(half_pc_hist)):
+        changes.append(float(0.5 * np.abs(half_pc_hist[index] - half_pc_hist[index - 1]).sum()))
+    half_offset = int(round((first_bar - first_half) / half_s)) if half_starts else 0
+    slot_weights: list[float] = []
+    slot_energy: list[float] = []
+    frame_peak = shifted.max(axis=1) if pg.shape[0] else np.zeros(0, dtype=np.float64)
+    for bar_index, start in enumerate(bar_starts):
+        half_index = half_offset + 2 * bar_index
+        slot_weights.append(changes[half_index] if 0 <= half_index < len(changes) else 0.0)
+        mask = (frame_times >= start) & (frame_times < start + bar_s)
+        slot_energy.append(float(frame_peak[mask].mean()) if mask.any() else 0.0)
+
+    return SegmentStats(
+        pc_hist=pc_hist,
+        bass_root_hints=hints,
+        bassline=_extract_bassline(transcription.notes, bar_starts, bar_s),
+        slot_weights=tuple(slot_weights),
+        slot_energy=tuple(slot_energy),
+        tonic_pc=segment_tonic.tonic_pc,
+        mode=segment_tonic.mode,
+        key_disagreement=disagree,
+        tuning_cents=applied_tuning,
+    )
+
+
+def store_segment_stats(sidecar: "Sidecar", segment: "Segment", stats: SegmentStats) -> None:
+    """Write ``stats`` onto an existing sidecar segment record (in place).
+
+    Fields land on the segment (segment-local, like A4's tempo
+    fields); callers keep the segment record A2 appended. Raises
+    ``ValueError`` if ``segment`` is not in ``sidecar.segments``.
+    """
+    if not any(record is segment for record in sidecar.segments):
+        raise ValueError("segment is not a record of this sidecar")
+    segment.pc_hist = [float(value) for value in stats.pc_hist]
+    segment.bass_root_hints = list(stats.bass_root_hints)
+    segment.bassline = (
+        [[float(start), float(dur), int(midi)] for start, dur, midi in stats.bassline]
+        if stats.bassline is not None
+        else None
+    )
+    segment.slot_weights = [float(value) for value in stats.slot_weights]
+    segment.slot_energy = [float(value) for value in stats.slot_energy]
