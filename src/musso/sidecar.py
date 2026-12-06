@@ -49,6 +49,14 @@ DESIGN appendix together):
     segments.melody_confidence T2.6 (#28) transcription
     segments.contour_f0_hz T2.6 (#28)   transcription
     segments.contour_voiced T2.6 (#28)  transcription
+    segments.melody_source A6 (#22)     segment_stats
+    segments.harmony_source A6 (#22)    segment_stats
+    segments.rung           A6 (#22)    segment_stats
+    segments.contour_voiced_fraction A6 (#22) segment_stats
+    segments.tonic_margin   A6 (#22)    segment_stats
+    segments.bass_hint_agreement A6 (#22) segment_stats
+    segments.tuning_offset  A6 (#22)    segment_stats
+    segments.low_tempo_confidence A6 (#22) segment_stats
     chosen              R1 (#42)        core
 
 ``stage_versions`` itself is the registered field; its subkeys are
@@ -117,6 +125,26 @@ contour or its confidence. ``melody_confidence`` is ``None``, and
 the contour pair ``None``, when T2.6 has not run (old files without
 the keys load as ``None``); the contour pair is both-or-neither
 with equal lengths.
+``segments.melody_source`` / ``harmony_source`` / ``rung`` and the
+raw-score/flag snapshots ``contour_voiced_fraction`` /
+``tonic_margin`` / ``bass_hint_agreement`` / ``tuning_offset`` /
+``low_tempo_confidence`` (registered by A6/#22, ``segment_stats``
+stage): the 2-D confidence grid output from
+:func:`musso.analysis.confidence_grid`. The stage key is
+``segment_stats``, not ``analysis``: like A5 the grid is a
+segment-local derivation FROM already-stored upstream products
+(T2.6 confidence/contour, A3 tonic margin, A5 bass hints), so
+bumping ``segment_stats`` invalidates exactly it, while bumping
+``analysis`` would needlessly discard whole-track A1-A4 work and
+bumping ``transcription`` would discard the BP products the grid
+merely reads. Vocabularies: melody_source in {transcribed,
+contour, chord-tone}, harmony_source in {fitted, detected, drone},
+rung in {L2, L1, L0}; raw scores are None when their upstream
+stage has not run. ``tuning_offset`` / ``low_tempo_confidence``
+are grid-time flag snapshots (defaults False on old files); the
+edge flag snapshot stays in the pre-existing ``segments.edge``
+(A2) and the raw melody score in ``segments.melody_confidence``
+(T2.6) -- A6 duplicates neither.
 
 Segments are append-only records keyed, with the sidecar-level
 ``pcm_hash``, by ``(pcm_hash, start_s, end_s, source)``: a future GUI's
@@ -186,6 +214,9 @@ _SIDECAR_FIELDS = frozenset(
 )
 _TONIC_MODES = frozenset({"major", "minor"})
 _TEMPO_SOURCES = frozenset({"flux", "notes"})
+_MELODY_SOURCES = frozenset({"transcribed", "contour", "chord-tone"})
+_HARMONY_SOURCES = frozenset({"fitted", "detected", "drone"})
+_RUNGS = frozenset({"L2", "L1", "L0"})
 _SEGMENT_FIELDS = frozenset(
     {
         "start_s",
@@ -210,6 +241,14 @@ _SEGMENT_FIELDS = frozenset(
         "melody_confidence",
         "contour_f0_hz",
         "contour_voiced",
+        "melody_source",
+        "harmony_source",
+        "rung",
+        "contour_voiced_fraction",
+        "tonic_margin",
+        "bass_hint_agreement",
+        "tuning_offset",
+        "low_tempo_confidence",
     }
 )
 
@@ -248,6 +287,14 @@ FIELD_REGISTRY: dict[str, tuple[str, str]] = {
     "segments.melody_confidence": ("T2.6 (#28)", "transcription"),
     "segments.contour_f0_hz": ("T2.6 (#28)", "transcription"),
     "segments.contour_voiced": ("T2.6 (#28)", "transcription"),
+    "segments.melody_source": ("A6 (#22)", "segment_stats"),
+    "segments.harmony_source": ("A6 (#22)", "segment_stats"),
+    "segments.rung": ("A6 (#22)", "segment_stats"),
+    "segments.contour_voiced_fraction": ("A6 (#22)", "segment_stats"),
+    "segments.tonic_margin": ("A6 (#22)", "segment_stats"),
+    "segments.bass_hint_agreement": ("A6 (#22)", "segment_stats"),
+    "segments.tuning_offset": ("A6 (#22)", "segment_stats"),
+    "segments.low_tempo_confidence": ("A6 (#22)", "segment_stats"),
     "chosen": ("R1 (#42)", "core"),
 }
 
@@ -465,6 +512,15 @@ class Segment:
     melody_confidence: float | None = None
     contour_f0_hz: list[float] | None = None
     contour_voiced: list[bool] | None = None
+    # A6 (#22) 2-D confidence grid; None/False until computed.
+    melody_source: str | None = None
+    harmony_source: str | None = None
+    rung: str | None = None
+    contour_voiced_fraction: float | None = None
+    tonic_margin: float | None = None
+    bass_hint_agreement: float | None = None
+    tuning_offset: bool = False
+    low_tempo_confidence: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -496,6 +552,14 @@ class Segment:
             "contour_voiced": (
                 list(self.contour_voiced) if self.contour_voiced is not None else None
             ),
+            "melody_source": self.melody_source,
+            "harmony_source": self.harmony_source,
+            "rung": self.rung,
+            "contour_voiced_fraction": self.contour_voiced_fraction,
+            "tonic_margin": self.tonic_margin,
+            "bass_hint_agreement": self.bass_hint_agreement,
+            "tuning_offset": self.tuning_offset,
+            "low_tempo_confidence": self.low_tempo_confidence,
         }
 
 
@@ -859,6 +923,38 @@ class Sidecar:
                 )
             if contour_f0_obj is not None and contour_voiced_obj is not None:
                 _validate_segment_contour(contour_f0_obj, contour_voiced_obj, base)
+            for vocab_name, vocab_value, vocab in (
+                ("melody_source", segment_obj.melody_source, _MELODY_SOURCES),
+                ("harmony_source", segment_obj.harmony_source, _HARMONY_SOURCES),
+                ("rung", segment_obj.rung, _RUNGS),
+            ):
+                if vocab_value is not None:
+                    vocab_text = _check_str(vocab_value, f"{base}.{vocab_name}")
+                    if vocab_text not in vocab:
+                        raise _fail(
+                            f"{base}.{vocab_name}",
+                            f"{vocab_name} must be one of {sorted(vocab)}, got {vocab_text!r}",
+                        )
+            for score_name, score_value in (
+                ("contour_voiced_fraction", segment_obj.contour_voiced_fraction),
+                ("bass_hint_agreement", segment_obj.bass_hint_agreement),
+            ):
+                if score_value is not None:
+                    checked_score = _check_number(score_value, f"{base}.{score_name}")
+                    if not 0.0 <= checked_score <= 1.0:
+                        raise _fail(f"{base}.{score_name}", f"{score_name} outside [0, 1]")
+            if segment_obj.tonic_margin is not None:
+                _check_number(segment_obj.tonic_margin, f"{base}.tonic_margin")
+            for flag_name, flag_value in (
+                ("tuning_offset", segment_obj.tuning_offset),
+                ("low_tempo_confidence", segment_obj.low_tempo_confidence),
+            ):
+                flag_obj: object = cast(object, flag_value)
+                if not isinstance(flag_obj, bool):
+                    raise _fail(
+                        f"{base}.{flag_name}",
+                        f"expected bool, got {type(flag_obj).__name__}",
+                    )
 
         chosen: object = cast(object, self.chosen)
         if not isinstance(chosen, dict):
@@ -1102,6 +1198,46 @@ class Sidecar:
                 contour_f0_value, contour_voiced_value = _validate_segment_contour(
                     contour_f0_raw, contour_voiced_raw, base
                 )
+            grid_vocab: dict[str, str | None] = {}
+            for vocab_name, vocab in (
+                ("melody_source", _MELODY_SOURCES),
+                ("harmony_source", _HARMONY_SOURCES),
+                ("rung", _RUNGS),
+            ):
+                vocab_raw: object = seg_map.get(vocab_name)
+                vocab_text: str | None = None
+                if vocab_raw is not None:
+                    vocab_text = _check_str(vocab_raw, f"{base}.{vocab_name}")
+                    if vocab_text not in vocab:
+                        raise _fail(
+                            f"{base}.{vocab_name}",
+                            f"{vocab_name} must be one of {sorted(vocab)}, got {vocab_text!r}",
+                        )
+                grid_vocab[vocab_name] = vocab_text
+            grid_scores: dict[str, float | None] = {}
+            for score_name in ("contour_voiced_fraction", "bass_hint_agreement"):
+                grid_score_raw: object = seg_map.get(score_name)
+                grid_score: float | None = None
+                if grid_score_raw is not None:
+                    grid_score = _check_number(grid_score_raw, f"{base}.{score_name}")
+                    if not 0.0 <= grid_score <= 1.0:
+                        raise _fail(f"{base}.{score_name}", f"{score_name} outside [0, 1]")
+                grid_scores[score_name] = grid_score
+            margin_raw: object = seg_map.get("tonic_margin")
+            margin_value: float | None = (
+                _check_number(margin_raw, f"{base}.tonic_margin")
+                if margin_raw is not None
+                else None
+            )
+            grid_flags: dict[str, bool] = {}
+            for flag_name in ("tuning_offset", "low_tempo_confidence"):
+                flag_raw: object = seg_map.get(flag_name, False)
+                if not isinstance(flag_raw, bool):
+                    raise _fail(
+                        f"{base}.{flag_name}",
+                        f"expected bool, got {type(flag_raw).__name__}",
+                    )
+                grid_flags[flag_name] = flag_raw
             segments.append(
                 Segment(
                     start_s=_check_number(seg_map["start_s"], f"{base}.start_s"),
@@ -1126,6 +1262,14 @@ class Sidecar:
                     melody_confidence=melody_confidence_value,
                     contour_f0_hz=contour_f0_value,
                     contour_voiced=contour_voiced_value,
+                    melody_source=grid_vocab["melody_source"],
+                    harmony_source=grid_vocab["harmony_source"],
+                    rung=grid_vocab["rung"],
+                    contour_voiced_fraction=grid_scores["contour_voiced_fraction"],
+                    tonic_margin=margin_value,
+                    bass_hint_agreement=grid_scores["bass_hint_agreement"],
+                    tuning_offset=grid_flags["tuning_offset"],
+                    low_tempo_confidence=grid_flags["low_tempo_confidence"],
                 )
             )
 

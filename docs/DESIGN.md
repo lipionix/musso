@@ -465,7 +465,7 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | Bassline extraction | lowest salient BP notes sustained ≥0.5 bar per slot → bassline notes or None | #19 | V2/V6 |
 | A5 acceptance gate | synthetic Am–F–C–G → roots correct ≥3/4 slots — test gate | #19 | V2 |
 | Confidence grid mapping | 9-cell table frozen: transcribed+fitted→L2, transcribed+detected→L2, transcribed+drone→L1, contour+fitted→L2, contour+detected→L2, contour+drone→L1, chord-tone+fitted→L1, chord-tone+detected→L1, chord-tone+drone→L0; filename L2 no suffix, L1 `-L1`, L0 `-L0` — frozen (V6 may re-tune thresholds, not remap cells, without a Decision) | #22; DESIGN C-21 | V6 |
-| Grid thresholds | — unpinned: raw scores owned by T2.6/A5, no numeric threshold exists yet (`TBD:P0.8/V2`) | #22; DESIGN §8 | V2/V6 |
+| Grid thresholds | starter constants in `musso.analysis` A6 section (one block, calibration `TBD:P0.8/V2`): melody transcribed ≥0.50, contour voiced ≥0.30, tonic fitted ≥0.15 / detected ≥0.05, bass agreement fitted ≥0.75 / detected ≥0.50, tuning flag \|cents\| ≥25, tempo flag <0.30 | #22; DESIGN §8 | V2/V6 |
 | Speech-like test spec | IOI pattern 80–180 ms with clear pitch classes on a beat grid must not auto-L0 — test fixture only, not a runtime gate | #22 acceptance | V2 |
 
 ### T2.x: transcription (Basic Pitch) + RMVPE conditionals
@@ -727,6 +727,14 @@ user-appended segment records use `segments.source` with `source="user"`.
 | segments.melody_confidence | T2.6 (#28) | transcription |
 | segments.contour_f0_hz | T2.6 (#28) | transcription |
 | segments.contour_voiced | T2.6 (#28) | transcription |
+| segments.melody_source | A6 (#22) | segment_stats |
+| segments.harmony_source | A6 (#22) | segment_stats |
+| segments.rung | A6 (#22) | segment_stats |
+| segments.contour_voiced_fraction | A6 (#22) | segment_stats |
+| segments.tonic_margin | A6 (#22) | segment_stats |
+| segments.bass_hint_agreement | A6 (#22) | segment_stats |
+| segments.tuning_offset | A6 (#22) | segment_stats |
+| segments.low_tempo_confidence | A6 (#22) | segment_stats |
 | chosen | R1 (#42) | core |
 
 `segments.melody_confidence` / `segments.contour_f0_hz` /
@@ -737,3 +745,14 @@ later): per-segment melody confidence and the persisted contour
 head (f0/frame 1-decimal Hz + voiced flag, ~86 fps × 32 s ≈ 2.8k
 values per list). Contour pair is both-or-neither, equal lengths;
 `None` until T2.6 runs.
+
+`segments.melody_source` / `harmony_source` / `rung` + raw scores
+`contour_voiced_fraction` / `tonic_margin` / `bass_hint_agreement` +
+flag snapshots `tuning_offset` / `low_tempo_confidence` (A6/#22) are
+segment-local derivations FROM stored upstream products (like A5),
+hence stage key `segment_stats` (not `analysis`, whose bump would
+discard whole-track A1–A4 work, and not `transcription`, whose bump
+would discard the BP products the grid merely reads). Raw melody
+score stays in `segments.melody_confidence` (T2.6) and the edge
+snapshot in `segments.edge` (A2); A6 duplicates neither. `None` /
+`false` until A6 runs.
