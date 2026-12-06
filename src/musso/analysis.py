@@ -657,3 +657,290 @@ def key_disagreement(first: TonicEstimate, second: TonicEstimate) -> bool:
     if first.tonic_pc is None or second.tonic_pc is None:
         return False
     return first.tonic_pc != second.tonic_pc or first.mode != second.mode
+
+
+# A2 segment candidates (issue #16) — appended section; the A1 code above is
+# untouched so parallel A3/A4 sections can land in this file independently.
+#
+# Semantics (starter constants, DESIGN appendix A2/A2b; calibration V2/V6):
+# cosine self-similarity over aggregated chroma (zero rows score 0 against
+# everything); diagonal runs are maximal lag diagonals whose every step is
+# >= RECURRENCE_THRESHOLD, lag 2-32 s, run length >= 8 s. Frame counts are
+# derived from ``window_s`` so second-based meanings survive a grown
+# aggregation window (at the default 0.5 s these are exactly lag 4-64
+# frames and min run 16 frames). Every frame covered by a run on either
+# side proposes a candidate starting there; its length is the longest
+# remaining run context from that frame, capped at 32 s. Score =
+# distinct-repeat count x min(duration, 32 s), repeats being run-aligned
+# occurrences of the full candidate thinned greedily (ascending) to starts
+# >= 16 s apart; no energy/slope terms (dropped, DESIGN C-32). Candidates
+# starting in the first 7% or ending in the last 7% are kept, edge=True.
+# Ranking is (-score, start_s, start_frame); NMS suppresses starts closer
+# than max(candidate lengths)/2 to a kept start (exactly at the radius is
+# kept); top-3 survive. Files < 32 s skip the search: exactly one
+# whole-file candidate, score = min(duration, 32 s) (repeat count 1 by
+# convention). The SSM is n x n over aggregated frames (n <= 2400 by the
+# A1 aggregation cap, so the matrix stays <= 2400^2).
+# ---------------------------------------------------------------------------
+
+from typing import TYPE_CHECKING  # noqa: E402
+
+if TYPE_CHECKING:  # noqa: E402
+    from musso.sidecar import Sidecar  # noqa: E402
+
+RECURRENCE_THRESHOLD = 0.80
+RECURRENCE_LAG_MIN_S = 2.0
+RECURRENCE_LAG_MAX_S = 32.0
+MIN_RUN_S = 8.0
+MAX_CANDIDATE_S = 32.0
+REPEAT_MIN_SEPARATION_S = 16.0
+EDGE_FRACTION = 0.07
+WHOLE_FILE_MAX_S = 32.0
+MAX_SEGMENT_CANDIDATES = 3
+
+
+@dataclass(frozen=True)
+class SegmentCandidate:
+    """One A2 segment candidate (sidecar ``segments[]`` fields plus frames)."""
+
+    start_s: float
+    end_s: float
+    edge: bool
+    score: float
+    centroid_hz: float
+    start_frame: int
+    end_frame: int
+
+    @property
+    def duration_s(self) -> float:
+        """Candidate span in seconds (``end_s - start_s``)."""
+        return self.end_s - self.start_s
+
+
+def _ceil_frame_count(seconds: float, window_s: float) -> int:
+    return max(1, math.ceil(seconds / window_s - 1e-9))
+
+
+def _floor_frame_count(seconds: float, window_s: float) -> int:
+    return max(1, math.floor(seconds / window_s + 1e-9))
+
+
+def _is_edge_candidate(start_s: float, end_s: float, duration_s: float) -> bool:
+    return start_s < EDGE_FRACTION * duration_s or end_s > (1.0 - EDGE_FRACTION) * duration_s
+
+
+def _diagonal_runs(ssm: np.ndarray, lag: int, min_run_frames: int) -> list[tuple[int, int]]:
+    """Maximal ``(start, length)`` runs of ``ssm[i, i+lag] >= threshold``."""
+    n_frames = int(ssm.shape[0])
+    if lag >= n_frames or n_frames - lag < min_run_frames:
+        return []
+    above = np.diagonal(ssm, offset=lag) >= RECURRENCE_THRESHOLD
+    padded = np.concatenate(([False], above, [False])).astype(np.int8)
+    changes = np.flatnonzero(np.diff(padded))
+    runs: list[tuple[int, int]] = []
+    for index in range(0, changes.shape[0] - 1, 2):
+        start = int(changes[index])
+        length = int(changes[index + 1]) - start
+        if length >= min_run_frames:
+            runs.append((start, length))
+    return runs
+
+
+def _rank_candidates(
+    candidates: tuple[SegmentCandidate, ...],
+) -> tuple[SegmentCandidate, ...]:
+    """Deterministic rank order: score desc, then earlier start/frame."""
+    return tuple(sorted(candidates, key=lambda c: (-c.score, c.start_s, c.start_frame)))
+
+
+def segment_candidates_from_chroma(
+    chroma: np.ndarray,
+    centroid_hz: np.ndarray,
+    *,
+    window_s: float,
+    duration_s: float,
+    times: np.ndarray | None = None,
+) -> tuple[SegmentCandidate, ...]:
+    """Top-3 A2 segment candidates from aggregated chroma (pure arrays in).
+
+    ``chroma`` is ``(n_frames, 12)`` aggregated chroma (A1 output, means of
+    per-frame L2 chroma); ``centroid_hz`` the matching aggregated centroid.
+    ``times`` holds aggregated window centres when available (A1 grid:
+    window ``i`` covers ``[i*window_s, (i+1)*window_s)``); otherwise the
+    grid is derived from ``window_s``. All second-based thresholds are
+    converted through ``window_s``, never a hardcoded 0.5 s. Returns fewer
+    than three candidates when fewer survive (none when no diagonal run
+    qualifies on a >= 32 s file, or when there are no frames at all).
+    """
+    chroma_arr = np.asarray(chroma, dtype=np.float64)
+    centroid_arr = np.asarray(centroid_hz, dtype=np.float64)
+    if not math.isfinite(window_s) or window_s <= 0.0:
+        raise ValueError(f"window_s must be positive and finite, got {window_s}")
+    if not math.isfinite(duration_s) or duration_s <= 0.0:
+        raise ValueError(f"duration_s must be positive and finite, got {duration_s}")
+    if chroma_arr.ndim != 2 or chroma_arr.shape[1] != 12:
+        raise ValueError(f"chroma must have shape (n_frames, 12), got {chroma_arr.shape}")
+    n_frames = int(chroma_arr.shape[0])
+    if centroid_arr.ndim != 1 or centroid_arr.shape[0] != n_frames:
+        raise ValueError(f"centroid_hz must have shape ({n_frames},), got {centroid_arr.shape}")
+    if times is not None:
+        times_arr = np.asarray(times, dtype=np.float64)
+        if times_arr.ndim != 1 or times_arr.shape[0] != n_frames:
+            raise ValueError(f"times must have shape ({n_frames},), got {times_arr.shape}")
+    else:
+        times_arr = (np.arange(n_frames, dtype=np.float64) + 0.5) * window_s
+    if n_frames == 0:
+        return ()
+
+    if duration_s < WHOLE_FILE_MAX_S:
+        candidate = SegmentCandidate(
+            start_s=0.0,
+            end_s=float(duration_s),
+            edge=_is_edge_candidate(0.0, float(duration_s), float(duration_s)),
+            score=float(min(duration_s, MAX_CANDIDATE_S)),
+            centroid_hz=float(np.mean(centroid_arr, dtype=np.float64)),
+            start_frame=0,
+            end_frame=n_frames,
+        )
+        return (candidate,)
+
+    norms = np.linalg.norm(chroma_arr, axis=1, keepdims=True)
+    unit = np.divide(chroma_arr, norms, out=np.zeros_like(chroma_arr), where=norms > 0.0)
+    ssm = unit @ unit.T
+
+    lag_min_frames = _ceil_frame_count(RECURRENCE_LAG_MIN_S, window_s)
+    lag_max_frames = _floor_frame_count(RECURRENCE_LAG_MAX_S, window_s)
+    min_run_frames = _ceil_frame_count(MIN_RUN_S, window_s)
+    max_candidate_frames = _floor_frame_count(MAX_CANDIDATE_S, window_s)
+
+    # Per start frame: (repeat start frame, longest run context from here).
+    supports: dict[int, list[tuple[int, int]]] = {}
+    for lag in range(lag_min_frames, lag_max_frames + 1):
+        if lag >= n_frames:
+            break
+        for run_start, run_length in _diagonal_runs(ssm, lag, min_run_frames):
+            run_end = run_start + run_length
+            for start in range(run_start, run_end):
+                remaining = min(run_end - start, max_candidate_frames)
+                supports.setdefault(start, []).append((start + lag, remaining))
+            for start in range(run_start + lag, run_end + lag):
+                remaining = min(run_end + lag - start, max_candidate_frames)
+                supports.setdefault(start, []).append((start - lag, remaining))
+
+    proposed: list[SegmentCandidate] = []
+    for start_frame in sorted(supports):
+        entries = supports[start_frame]
+        candidate_len = max(max_len for _, max_len in entries)
+        if candidate_len < min_run_frames:
+            continue
+        end_frame = min(start_frame + candidate_len, n_frames)
+        if end_frame - start_frame < min_run_frames:
+            continue
+        repeat_starts = sorted(
+            {
+                repeat
+                for repeat, max_len in entries
+                if max_len >= candidate_len and repeat != start_frame
+            }
+        )
+        distinct = 0
+        last_kept: int | None = None
+        for repeat in repeat_starts:
+            if last_kept is None or (
+                (repeat - last_kept) * window_s >= REPEAT_MIN_SEPARATION_S - 1e-9
+            ):
+                distinct += 1
+                last_kept = repeat
+        start_s = max(0.0, float(times_arr[start_frame] - window_s / 2.0))
+        end_s = min(float(duration_s), float(times_arr[end_frame - 1] + window_s / 2.0))
+        if end_s <= start_s:
+            continue
+        duration = end_s - start_s
+        proposed.append(
+            SegmentCandidate(
+                start_s=start_s,
+                end_s=end_s,
+                edge=_is_edge_candidate(start_s, end_s, float(duration_s)),
+                score=float(distinct * min(duration, MAX_CANDIDATE_S)),
+                centroid_hz=mean_centroid_hz(centroid_arr, start_frame, end_frame),
+                start_frame=start_frame,
+                end_frame=end_frame,
+            )
+        )
+
+    kept: list[SegmentCandidate] = []
+    for candidate in _rank_candidates(tuple(proposed)):
+        suppressed = any(
+            abs(candidate.start_frame - other.start_frame) * window_s
+            < max(candidate.duration_s, other.duration_s) / 2.0 - 1e-9
+            for other in kept
+        )
+        if not suppressed:
+            kept.append(candidate)
+    return tuple(kept[:MAX_SEGMENT_CANDIDATES])
+
+
+def segment_candidates(analysis: CoarseAnalysis) -> tuple[SegmentCandidate, ...]:
+    """Top-3 A2 candidates for one coarse analysis (rank order).
+
+    Duration comes from ``analysis.n_samples / SAMPLE_RATE`` so the
+    < 32 s whole-file rule measures real audio seconds, not frame-grid
+    span. Empty analyses (no aggregated frames) return ``()``.
+    """
+    aggregated = analysis.aggregated
+    if aggregated.chroma.shape[0] == 0 or analysis.n_samples == 0:
+        return ()
+    return segment_candidates_from_chroma(
+        aggregated.chroma,
+        aggregated.centroid_hz,
+        window_s=aggregated.window_s,
+        duration_s=analysis.n_samples / SAMPLE_RATE,
+        times=aggregated.times,
+    )
+
+
+def chosen_segment(
+    candidates: tuple[SegmentCandidate, ...],
+) -> SegmentCandidate | None:
+    """Rank-1 candidate (A2's selection policy), or ``None`` when empty.
+
+    Ranking is applied here so callers need not pass pre-sorted input:
+    highest score, then earlier start, then lower frame index.
+    """
+    ranked = _rank_candidates(candidates)
+    return ranked[0] if ranked else None
+
+
+def store_segment_candidates(
+    sidecar: "Sidecar", candidates: tuple[SegmentCandidate, ...]
+) -> SegmentCandidate | None:
+    """Append top-3 candidates to ``sidecar.segments``; set rank-1 chosen.
+
+    Appends ``source="auto"`` records (never overwrites existing, e.g.
+    user, records — call on a freshly built sidecar per analysis run) and
+    writes ``sidecar.chosen["chosen_segment"]`` as the rank-1 candidate's
+    plain fields (removed when there are no candidates). Returns the
+    chosen candidate or ``None``.
+    """
+    ranked = _rank_candidates(candidates)[:MAX_SEGMENT_CANDIDATES]
+    for candidate in ranked:
+        sidecar.append_segment(
+            candidate.start_s,
+            candidate.end_s,
+            source="auto",
+            centroid_hz=candidate.centroid_hz,
+            score=candidate.score,
+            edge=candidate.edge,
+        )
+    chosen = ranked[0] if ranked else None
+    if chosen is None:
+        sidecar.chosen.pop("chosen_segment", None)
+    else:
+        sidecar.chosen["chosen_segment"] = {
+            "start_s": chosen.start_s,
+            "end_s": chosen.end_s,
+            "edge": chosen.edge,
+            "score": chosen.score,
+            "centroid_hz": chosen.centroid_hz,
+        }
+    return chosen

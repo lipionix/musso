@@ -706,4 +706,6 @@ user-appended segment records use `segments.source` with `source="user"`.
 | segments.centroid_hz | A1 (#14) | analysis |
 | tuning_cents | A3 (#17) | analysis |
 | tonic | A3 (#17) | analysis |
+| segments.score | A2 (#16) | analysis |
+| segments.edge | A2 (#16) | analysis |
 | chosen | R1 (#42) | core |
