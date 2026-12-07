@@ -18,6 +18,12 @@ Maintenance (manual, per version — no release automation yet):
 
 ## [Unreleased]
 
+### Added
+
+- Exact synth primitives S1 (#30): `js_round`, `tri4`, `pulse` (zero-mean),
+  `exp_decay`, `midi_hz`, `bitcrush` in `synth.py`, tested exact against
+  the P0.4 goldens.
+
 ## [0.3.0] - 2026-12-06
 
 Phase 3: Transcription (milestone v0.3.0, issues #23–#28). #23–#25, #27
