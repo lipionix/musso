@@ -410,17 +410,6 @@ def test_onnxruntime_and_scipy_imports_are_lazy() -> None:
 
 
 @pytest.fixture(scope="module")
-def rmvpe_path() -> Path:
-    path = rmvpe_model_path()
-    if not path.is_file():
-        pytest.skip(
-            f"RMVPE weights absent at {path} (361 MB XDG-cache fetch; "
-            "see THIRD_PARTY.md) — skipping RMVPE model tests"
-        )
-    return path
-
-
-@pytest.fixture(scope="module")
 def vocal_pcm() -> np.ndarray:
     return _formant_vocal_pcm(VOCAL_NOTES, VOCAL_TOTAL_S)
 

@@ -45,7 +45,7 @@ from musso.analysis import (
     vocal_repeat_count,
     vocal_repeat_term,
 )
-from musso.transcription import RmvpeContour, RmvpeTranscription, rmvpe_contour, rmvpe_model_path
+from musso.transcription import RmvpeContour, RmvpeTranscription, rmvpe_contour
 
 SR = 22050
 HOOK = [69, 72, 76, 79, 81, 79, 76, 72]
@@ -357,17 +357,6 @@ def test_vocal_candidate_record_fields(fixture_analysis: CoarseAnalysis) -> None
 
 
 # --- model-backed acceptance (skip loudly when weights absent) -------------
-
-
-@pytest.fixture(scope="module")
-def rmvpe_path() -> Path:
-    path = rmvpe_model_path()
-    if not path.is_file():
-        pytest.skip(
-            f"RMVPE weights absent at {path} (361 MB XDG-cache fetch; "
-            "see THIRD_PARTY.md) — skipping RMVPE model tests"
-        )
-    return path
 
 
 @pytest.fixture(scope="module")
