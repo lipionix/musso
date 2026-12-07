@@ -163,10 +163,11 @@ def test_silence_yields_no_notes() -> None:
     assert result.posteriorgram.shape == (86, 264)
 
 
-def test_onnxruntime_import_is_lazy() -> None:
+def test_onnxruntime_and_scipy_imports_are_lazy() -> None:
     code = (
         "import sys; import musso.transcription; "
-        "assert 'onnxruntime' not in sys.modules, 'onnxruntime imported eagerly'; print('lazy-ok')"
+        "assert 'onnxruntime' not in sys.modules, 'onnxruntime imported eagerly'; "
+        "assert 'scipy' not in sys.modules, 'scipy imported eagerly'; print('lazy-ok')"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False

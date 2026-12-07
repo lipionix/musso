@@ -25,8 +25,6 @@ weights are absent; they never pass silently over a missing model.
 """
 
 import math
-import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -391,19 +389,6 @@ def test_rmvpe_programming_errors_raise() -> None:
         transcribe_rmvpe([0.0] * SR, SR)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="sr=22050"):
         rmvpe_contour(tone, 16000)
-
-
-def test_onnxruntime_and_scipy_imports_are_lazy() -> None:
-    code = (
-        "import sys; import musso.transcription; "
-        "assert 'onnxruntime' not in sys.modules, 'onnxruntime imported eagerly'; "
-        "assert 'scipy' not in sys.modules, 'scipy imported eagerly'; print('lazy-ok')"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "lazy-ok" in proc.stdout
 
 
 # --- model-backed tests (skip loudly when weights are absent) ---------
