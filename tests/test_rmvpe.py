@@ -430,7 +430,7 @@ def test_rmvpe_weights_verify_against_pin(rmvpe_path: Path) -> None:
     assert rmvpe_path.stat().st_size == RMVPE_MODEL_SIZE_BYTES
 
 
-def test_pure_tone_contour_andnote_event(rmvpe_path: Path) -> None:
+def test_pure_tone_contour_and_note(rmvpe_path: Path) -> None:
     tone = (0.5 * np.sin(2 * np.pi * 220 * np.arange(SR) / SR)).astype(np.float32)
     contour = rmvpe_contour(tone, SR)
     assert contour is not None

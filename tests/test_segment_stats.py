@@ -271,6 +271,8 @@ def _slot_matches(hints: tuple[int | None, ...], roots: list[int]) -> int:
     return sum(1 for bar, root in enumerate(roots) if root in hints[2 * bar : 2 * bar + 2])
 
 
+@pytest.mark.model
+@pytest.mark.gate
 def test_real_bp_am_f_c_g_roots(require_bp_model: None) -> None:
     # Acceptance: synthetic Am-F-C-G -> roots correct >= 3/4 slots.
     pcm = _progression_pcm(
@@ -281,6 +283,7 @@ def test_real_bp_am_f_c_g_roots(require_bp_model: None) -> None:
     assert stats.bass_root_hints == (9, 9, 5, 5, 0, 0, 7, 7)
 
 
+@pytest.mark.model
 def test_real_bp_dorian_follows_data_not_preset(require_bp_model: None) -> None:
     # D Dorian roots D-E-F-G under an A-minor whole-track prior:
     # the preset prior must not drag roots onto A-minor presets.
@@ -303,6 +306,7 @@ def _detuned_saw(midi_float: float, seconds: float = 4.0) -> np.ndarray:
     return np.where(gate, tone, 0.0).astype(np.float32)
 
 
+@pytest.mark.model
 def test_real_bp_detuned40_pc_argmax_after_tuning(require_bp_model: None) -> None:
     # Acceptance: +40c detuned A -> PC argmax still A after A3 tuning.
     pcm = _detuned_saw(69.4)

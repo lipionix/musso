@@ -176,6 +176,7 @@ def test_correlate_flat_histogram_is_defined_zero() -> None:
         (_d_dorian_track, 2, "minor"),
     ],
 )
+@pytest.mark.gate
 def test_synthetic_tracks_correct_tonic_top1(
     track: Any, expected_pc: int, expected_mode: str
 ) -> None:

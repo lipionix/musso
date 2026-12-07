@@ -238,6 +238,8 @@ def test_centroid_hz_registry_and_sidecar_roundtrip() -> None:
         Sidecar.from_dict(bad)
 
 
+@pytest.mark.slow
+@pytest.mark.gate
 def test_five_minute_stage_timing_median_of_3() -> None:
     # Acceptance gate: median-of-3 < 2 s on the DESIGN hardware-floor
     # class (>=6 cores, >=16 GiB RAM). Below that class the number is

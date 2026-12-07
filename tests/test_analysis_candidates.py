@@ -80,6 +80,7 @@ def test_repeated_section_ranks_top3() -> None:
     assert iou(candidates[0].start_s, candidates[0].end_s, 24.0, 40.0) >= 0.5
 
 
+@pytest.mark.gate
 def test_pure_loop_top1_top2_ratio() -> None:
     loop = _section(VERSE)
     pcm = np.tile(loop, 16)  # identical 4 bars throughout, 128 s

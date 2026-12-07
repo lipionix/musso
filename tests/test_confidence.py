@@ -138,6 +138,7 @@ def test_melody_confidence_invalid_inputs_raise() -> None:
         melody_confidence("nope", 4.0)  # type: ignore[arg-type]
 
 
+@pytest.mark.model
 def test_real_clear_melody_confidence_exceeds_noise_fixture() -> None:
     generated = [
         (round(0.3 + 0.55 * i, 3), round(0.75 + 0.55 * i, 3), midi)

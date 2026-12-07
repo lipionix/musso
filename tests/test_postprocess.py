@@ -155,7 +155,7 @@ def test_no_target_keeps_whole_line_as_phrase() -> None:
     assert result.phrase_len_s == pytest.approx(5.9)
 
 
-def test_empty_and_singlenote_event() -> None:
+def test_empty_and_single_note() -> None:
     empty = postprocess(())
     assert empty.notes == ()
     assert empty.phrase_len_s == 0.0
