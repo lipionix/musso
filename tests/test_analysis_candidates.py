@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
-from helpers import midi_to_freq
+from helpers import iou, midi_to_freq
 
 from musso.analysis import (
     SAMPLE_RATE,
@@ -63,12 +63,6 @@ def _verse_chorus_song() -> np.ndarray:
     )
 
 
-def _iou(start_a: float, end_a: float, start_b: float, end_b: float) -> float:
-    overlap = max(0.0, min(end_a, end_b) - max(start_a, start_b))
-    union = max(end_a, end_b) - min(start_a, start_b)
-    return overlap / union if union > 0.0 else 0.0
-
-
 def test_repeated_section_ranks_top3() -> None:
     candidates = segment_candidates(analyze_coarse(_verse_chorus_song()))
     assert len(candidates) == 3
@@ -78,12 +72,12 @@ def test_repeated_section_ranks_top3() -> None:
     assert all(c.centroid_hz > 0.0 for c in candidates)
     # A chorus occurrence (ground truth) is hit at IoU >= 0.5 by a top-3 pick.
     assert any(
-        _iou(c.start_s, c.end_s, start, end) >= 0.5
+        iou(c.start_s, c.end_s, start, end) >= 0.5
         for c in candidates
         for start, end in CHORUS_INTERVALS
     )
     # Rank 1 is a repeated 8-bar verse+chorus block occurrence.
-    assert _iou(candidates[0].start_s, candidates[0].end_s, 24.0, 40.0) >= 0.5
+    assert iou(candidates[0].start_s, candidates[0].end_s, 24.0, 40.0) >= 0.5
 
 
 def test_pure_loop_top1_top2_ratio() -> None:

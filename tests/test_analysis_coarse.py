@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import scipy.signal  # pyright: ignore[reportMissingTypeStubs]  # scipy ships no stubs
 from _pytest.monkeypatch import MonkeyPatch
-from helpers import midi_to_freq
+from helpers import chord_pcm, midi_to_freq
 
 from musso.analysis import (
     AGGREGATION_WINDOW_S,
@@ -31,15 +31,6 @@ def _tone(freq_hz: float, seconds: float, amplitude: float = 0.5) -> np.ndarray:
     count = int(round(seconds * SR))
     t = np.arange(count, dtype=np.float64) / SR
     return (amplitude * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
-
-
-def _chord(notes: Sequence[tuple[int, float]], seconds: float) -> np.ndarray:
-    count = int(round(seconds * SR))
-    t = np.arange(count, dtype=np.float64) / SR
-    samples = np.zeros(count, dtype=np.float64)
-    for midi, weight in notes:
-        samples += weight * np.sin(2.0 * np.pi * midi_to_freq(midi) * t)
-    return samples.astype(np.float32)
 
 
 def _interior_argmax_fraction(
@@ -89,10 +80,10 @@ def test_chord_sequence_argmax_pc() -> None:
     # Root-weighted chords, 2 s each: C, F, G, Am.
     sequence = np.concatenate(
         [
-            _chord([(60, 1.0), (64, 0.35), (67, 0.35)], 2.0),
-            _chord([(65, 1.0), (69, 0.35), (72, 0.35)], 2.0),
-            _chord([(67, 1.0), (71, 0.35), (74, 0.35)], 2.0),
-            _chord([(57, 1.0), (60, 0.35), (64, 0.35)], 2.0),
+            chord_pcm([(60, 1.0), (64, 0.35), (67, 0.35)], 2.0),
+            chord_pcm([(65, 1.0), (69, 0.35), (72, 0.35)], 2.0),
+            chord_pcm([(67, 1.0), (71, 0.35), (74, 0.35)], 2.0),
+            chord_pcm([(57, 1.0), (60, 0.35), (64, 0.35)], 2.0),
         ]
     )
     result = analyze_coarse(sequence)
@@ -213,7 +204,7 @@ def test_aggregation_cap_grows_window_and_logs(
 
 
 def test_spectral_peaks_chord_and_band() -> None:
-    result = analyze_coarse(_chord([(60, 1.0), (64, 0.35), (67, 0.35)], 2.0))
+    result = analyze_coarse(chord_pcm([(60, 1.0), (64, 0.35), (67, 0.35)], 2.0))
     peaks = spectral_peaks(result, 20, top_n=3)
     assert [round(p.freq_hz) for p in peaks] == [
         round(midi_to_freq(60)),

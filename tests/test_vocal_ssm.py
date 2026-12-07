@@ -31,7 +31,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import midi_to_freq
+from helpers import iou, midi_to_freq
 
 from musso.analysis import (
     VOCAL_TERM_WEIGHT,
@@ -161,12 +161,6 @@ def _synthetic_f0() -> np.ndarray:
             stop = int((section_start + (index + 1) * note_s) * 100)
             f0[start:stop] = midi_to_freq(midi)
     return f0
-
-
-def _iou(start_a: float, end_a: float, start_b: float, end_b: float) -> float:
-    overlap = max(0.0, min(end_a, end_b) - max(start_a, start_b))
-    union = max(end_a, end_b) - min(start_a, start_b)
-    return overlap / union if union > 0.0 else 0.0
 
 
 @pytest.fixture(scope="module")
@@ -301,7 +295,7 @@ def test_fixture_base_ranking_recorded(fixture_analysis: CoarseAnalysis) -> None
     assert [(c.start_s, c.score) for c in base] == [(0.0, 24.0), (24.0, 24.0), (40.0, 16.0)]
     # Rank-1 base span is a decoy block, not a chorus occurrence.
     assert (
-        max(_iou(base[0].start_s, base[0].end_s, start, end) for start, end in CHORUS_INTERVALS)
+        max(iou(base[0].start_s, base[0].end_s, start, end) for start, end in CHORUS_INTERVALS)
         < 0.5
     )
 
@@ -313,7 +307,7 @@ def test_with_vocal_synthetic_f0_flips_rank1(fixture_analysis: CoarseAnalysis) -
     top = scored[0]
     assert (top.start_s, top.end_s) == pytest.approx((40.0, 48.0))
     assert max(
-        _iou(top.start_s, top.end_s, start, end) for start, end in CHORUS_INTERVALS
+        iou(top.start_s, top.end_s, start, end) for start, end in CHORUS_INTERVALS
     ) == pytest.approx(1.0)
     # Breakdown: base + vocal term (2 repeats x 8 s), decoys repeat 0 vocally.
     assert top.base_score == pytest.approx(16.0)
@@ -396,7 +390,7 @@ def test_rmvpe_chorus_ranks_top1_with_vocal_term(
     top = scored[0]
     assert (top.start_s, top.end_s) == pytest.approx((40.0, 48.0))
     assert max(
-        _iou(top.start_s, top.end_s, start, end) for start, end in CHORUS_INTERVALS
+        iou(top.start_s, top.end_s, start, end) for start, end in CHORUS_INTERVALS
     ) == pytest.approx(1.0)
     assert top.base_score == pytest.approx(16.0)
     assert top.vocal_repeats == 2

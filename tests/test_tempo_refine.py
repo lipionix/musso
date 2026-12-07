@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+from helpers import phase_error
 
 from musso.analysis import (
     SAMPLE_RATE,
@@ -98,11 +99,6 @@ def _melody_notes(
     return tuple(notes)
 
 
-def _phase_error(phase_s: float, expected_s: float, bpm: float) -> float:
-    bar_s = 4.0 * 60.0 / bpm
-    return (phase_s - expected_s + bar_s / 2.0) % bar_s - bar_s / 2.0
-
-
 def _wrong_flux_fixture() -> np.ndarray:
     """Strong 90 bpm clicks swamp the flux onset envelope; the quiet
     126 bpm melody is what BP hears. Construction: spectral flux is
@@ -125,7 +121,7 @@ def test_notes_refine_where_flux_wrong(caplog: pytest.LogCaptureFixture) -> None
 
     assert refined.source == "notes"
     assert refined.tempo_bpm == pytest.approx(TRUE_BPM, rel=0.02)
-    assert abs(_phase_error(refined.bar_phase_s, TRUE_PHASE_S, TRUE_BPM)) <= (
+    assert abs(phase_error(refined.bar_phase_s, TRUE_PHASE_S, TRUE_BPM)) <= (
         0.10 * 4.0 * 60.0 / TRUE_BPM
     )
     assert refined.unit_bars == 4

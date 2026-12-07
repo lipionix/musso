@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
-from helpers import midi_to_freq
+from helpers import chord_pcm, midi_to_freq
 
 from musso.analysis import (
     SAMPLE_RATE,
@@ -31,15 +31,6 @@ def _tone(midi: int, seconds: float, cents: float = 0.0) -> np.ndarray:
     return (0.5 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
 
 
-def _chord(notes: Sequence[tuple[int, float]], seconds: float) -> np.ndarray:
-    count = int(round(seconds * SR))
-    t = np.arange(count, dtype=np.float64) / SR
-    samples = np.zeros(count, dtype=np.float64)
-    for midi, weight in notes:
-        samples += weight * np.sin(2.0 * np.pi * midi_to_freq(midi) * t)
-    return samples.astype(np.float32)
-
-
 def _sequence(parts: Sequence[np.ndarray]) -> np.ndarray:
     return np.concatenate(parts)
 
@@ -48,10 +39,10 @@ def _c_major_track() -> np.ndarray:
     # Root-weighted triads C - F - G - Am, 2 s each.
     return _sequence(
         [
-            _chord([(60, 1.0), (64, 0.35), (67, 0.35)], 2.0),
-            _chord([(65, 1.0), (69, 0.35), (72, 0.35)], 2.0),
-            _chord([(67, 1.0), (71, 0.35), (74, 0.35)], 2.0),
-            _chord([(57, 1.0), (60, 0.35), (64, 0.35)], 2.0),
+            chord_pcm([(60, 1.0), (64, 0.35), (67, 0.35)], 2.0),
+            chord_pcm([(65, 1.0), (69, 0.35), (72, 0.35)], 2.0),
+            chord_pcm([(67, 1.0), (71, 0.35), (74, 0.35)], 2.0),
+            chord_pcm([(57, 1.0), (60, 0.35), (64, 0.35)], 2.0),
         ]
     )
 
@@ -60,10 +51,10 @@ def _a_minor_track() -> np.ndarray:
     # Am - F - C - G with the tonic chord held twice as long.
     return _sequence(
         [
-            _chord([(57, 1.0), (60, 0.35), (64, 0.35)], 4.0),
-            _chord([(65, 1.0), (69, 0.35), (72, 0.35)], 2.0),
-            _chord([(60, 1.0), (64, 0.35), (67, 0.35)], 2.0),
-            _chord([(67, 1.0), (71, 0.35), (74, 0.35)], 2.0),
+            chord_pcm([(57, 1.0), (60, 0.35), (64, 0.35)], 4.0),
+            chord_pcm([(65, 1.0), (69, 0.35), (72, 0.35)], 2.0),
+            chord_pcm([(60, 1.0), (64, 0.35), (67, 0.35)], 2.0),
+            chord_pcm([(67, 1.0), (71, 0.35), (74, 0.35)], 2.0),
         ]
     )
 
@@ -72,10 +63,10 @@ def _f_sharp_major_track() -> np.ndarray:
     # F# - C# - G# - D#m with the tonic chord held twice as long.
     return _sequence(
         [
-            _chord([(66, 1.0), (70, 0.35), (73, 0.35)], 4.0),
-            _chord([(61, 1.0), (65, 0.35), (68, 0.35)], 2.0),
-            _chord([(68, 1.0), (72, 0.35), (75, 0.35)], 2.0),
-            _chord([(63, 1.0), (66, 0.35), (70, 0.35)], 2.0),
+            chord_pcm([(66, 1.0), (70, 0.35), (73, 0.35)], 4.0),
+            chord_pcm([(61, 1.0), (65, 0.35), (68, 0.35)], 2.0),
+            chord_pcm([(68, 1.0), (72, 0.35), (75, 0.35)], 2.0),
+            chord_pcm([(63, 1.0), (66, 0.35), (70, 0.35)], 2.0),
         ]
     )
 

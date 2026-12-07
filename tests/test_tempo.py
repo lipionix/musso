@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+from helpers import phase_error
 
 from musso.analysis import (
     FALLBACK_TEMPO_BPM,
@@ -54,17 +55,12 @@ def _clicks(
     return samples.astype(np.float32)
 
 
-def _phase_error(phase_s: float, expected_s: float, bpm: float) -> float:
-    bar_s = 4.0 * 60.0 / bpm
-    return (phase_s - expected_s + bar_s / 2.0) % bar_s - bar_s / 2.0
-
-
 def _assert_tempo_and_phase(
     estimate_bpm: float, bar_phase_s: float, bpm: float, phase: float
 ) -> None:
     assert estimate_bpm == pytest.approx(bpm, rel=0.02)
     bar_s = 4.0 * 60.0 / bpm
-    assert abs(_phase_error(bar_phase_s, phase, bpm)) <= 0.10 * bar_s
+    assert abs(phase_error(bar_phase_s, phase, bpm)) <= 0.10 * bar_s
 
 
 @pytest.mark.parametrize("bpm", [94.0, 126.0, 140.0])
