@@ -23,6 +23,10 @@ Maintenance (manual, per version — no release automation yet):
 - Exact synth primitives S1 (#30): `js_round`, `tri4`, `pulse` (zero-mean),
   `exp_decay`, `midi_hz`, `bitcrush` in `synth.py`, tested exact against
   the P0.4 goldens.
+- `SegmentSchedule` interface I1 (#29): frozen `SegmentSchedule` and nested
+  dataclasses (`Segment`, `Key`, `Tempo`, `Slot`, `Gains`, `Overrides`,
+  `Journal`/`TrackAdded`) with field-path validation and `derive_seed`
+  (`splitmix64` with `NS=0x4D5553534F31`) in `schedule.py`.
 
 ## [0.3.0] - 2026-12-06
 
