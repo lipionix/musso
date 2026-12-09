@@ -34,6 +34,19 @@ heard via the extended render folded into the head blend (no discard
 at ``len``; span audio past ``len+xf`` is outside the loop by
 definition of the method).
 
+R2 single-track render (issue #43): ``render_track(schedule)`` resets
+state per track and runs the full staging — hiss=0 variant render
+measured with the S8 meter and normalised to ``TARGET_I_LUFS`` excl.
+hiss, hiss component (full minus bus variant) rescaled to
+``HISS_REL_RMS_DB`` re the normalised bus RMS times the schedule hiss
+gain, schedule ``trim_db``/``common_db`` applied pre-crush, true-peak
+anchored at ``TRUE_PEAK_CEILING_DBTP`` (tanh safety ceiling only when
+the excess is within ``GR_MAX_DB``, linear attenuation instead beyond
+that), THEN ``finalize``. The returned :class:`RenderedTrack` carries
+the int16 loop plus every staging/metric figure (loudness before/
+after, GR per the S8 definition, hiss level, seam metrics) and the
+``HOOK_SKETCH_LABEL`` that every output carries.
+
 Contract: ``state`` must be the state at ``t0`` — a fresh state with
 ``t0 == 0``, or the ``state_out`` of a render ending at ``t0`` — with
 ``state.sr == schedule.sr`` and its hiss LFSR seeded from the schedule
@@ -56,10 +69,12 @@ and the int16 full-scale mapping in ``finalize``.
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TextIO
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from musso.loudness import gain_reduction_db, measure_loudness, true_peak_dbfs
 from musso.schedule import SegmentSchedule, Slot
 from musso.synth.primitives import (
     PAD_LP_HZ,
@@ -78,6 +93,7 @@ from musso.synth.voices import (
     PAD_PULSE_DUTY,
     PAD_PULSE_GAIN,
     PAD_TRI_GAIN,
+    hiss_seed,
     render_bass,
     render_hiss,
     render_lead,
@@ -564,8 +580,280 @@ def seam_metrics(pcm: ArrayLike, sr: int) -> SeamMetrics:
     )
 
 
+# --- R2 single-track render (issue #43) -------------------------------------
+# Staging constants: synth-spec R2 values (DESIGN Appendix I1/R1-R4 rows,
+# starter, P0.8 owns tuning / V2 calibrates). The target lives here, not in
+# musso.loudness: loudness.py is the frozen S8 meter, this is R2 staging policy.
+TARGET_I_LUFS = -18.0  # synth-spec R2: bus integrated target excl. hiss, starter (P0.8 owns)
+HISS_REL_RMS_DB = (
+    -30.0
+)  # synth-spec R2: hiss RMS re normalised-bus RMS, starter (x schedule hiss gain)
+TRUE_PEAK_CEILING_DBTP = -1.0  # synth-spec R2: post-finalize true-peak anchor, starter
+GR_MAX_DB = 1.5  # synth-spec C-04/R2: tanh GR ceiling; excess attenuates instead, starter
+HOOK_SKETCH_LABEL = "hook sketch — contour/rhythm kept, harmony/tempo/timbre approximated"
+# synth-spec R2: label every output carries (R07 §6 generalised, #43).
+_POST_CRUSH_TP_MARGIN_DB = (
+    0.05  # musso-cleanup: 10-bit crush moves TP <~0.01 dB; margin + retry loop guarantee the anchor
+)
+_POST_CRUSH_TP_RETRIES = 3  # musso-cleanup: bounded post-finalize TP backstop iterations
+_LUFS_CONVERGE_TOL_LU = (
+    0.01  # musso-cleanup: re-measure loop tolerance (absolute gate can shift a large boost)
+)
+
+
+def _lin(db: float) -> float:
+    return 10.0 ** (db / 20.0)
+
+
+def _rms(x: F64) -> float:
+    return float(np.sqrt(np.mean(x * x))) if x.size else 0.0
+
+
+def _tanh_ceiling(x: F64, ceiling_lin: float) -> F64:
+    """Gentle tanh safety ceiling (musso-cleanup formula, issue #43).
+
+    DESIGN names a tanh ceiling but pins no formula, and the naive
+    ``tanh(x)`` already drops ~1.9 dB of GR at the -1.0 dBTP ceiling —
+    past the ``GR_MAX_DB`` budget for any nonzero excess. Used instead:
+    ``y = A*tanh(x/A)`` with unit small-signal gain (identity tangent at
+    0, so quiet material is untouched) and asymptote ``A`` solved by
+    bisection so the sample peak lands exactly on ``ceiling_lin``.
+    ``A*tanh(peak/A)`` increases monotonically from ``ceiling_lin`` (at
+    ``A = ceiling_lin``) toward ``peak`` (as ``A`` grows), so one root
+    exists whenever ``peak > ceiling_lin``.
+    """
+    peak = float(np.max(np.abs(x))) if x.size else 0.0
+    if peak <= ceiling_lin:
+        return x.copy()
+    lo, hi = ceiling_lin, peak * 1024.0  # musso-cleanup: hi bracket, f(hi) ~ peak > ceiling
+    for _ in range(80):  # musso-cleanup: bisection, bracket shrinks below float resolution
+        mid = 0.5 * (lo + hi)
+        if mid * math.tanh(peak / mid) < ceiling_lin:
+            lo = mid
+        else:
+            hi = mid
+    return hi * np.tanh(x / hi)
+
+
+def _anchor_true_peak(mix: F64, sr: int) -> tuple[F64, float, bool, float]:
+    """TP anchor stage (issue #43): ``(out, gain_db, ceiling_applied, gr_db)``.
+
+    No-op (gain 0, no waveshaper) when the S8 true peak already meets
+    ``TRUE_PEAK_CEILING_DBTP``. Excess within ``GR_MAX_DB`` (incl. the
+    crush margin) takes the tanh safety ceiling; larger excess
+    attenuates linearly by the excess (+margin) instead and reports
+    GR 0.0 (no waveshaper ran) — the #43 fail rule.
+    """
+    tp = true_peak_dbfs(mix, sr)
+    if not math.isfinite(tp) or tp <= TRUE_PEAK_CEILING_DBTP:
+        return mix.copy(), 0.0, False, 0.0
+    needed_db = tp - TRUE_PEAK_CEILING_DBTP
+    if needed_db + _POST_CRUSH_TP_MARGIN_DB <= GR_MAX_DB:
+        target_lin = _lin(TRUE_PEAK_CEILING_DBTP - _POST_CRUSH_TP_MARGIN_DB)
+        out = _tanh_ceiling(mix, target_lin)
+        gr_db = gain_reduction_db(mix, out)  # S8 definition: sample peak before - after
+        if gr_db <= GR_MAX_DB:
+            return out, 0.0, True, float(gr_db)
+    gain_db = -(needed_db + _POST_CRUSH_TP_MARGIN_DB)
+    return mix * _lin(gain_db), float(gain_db), False, 0.0
+
+
+@dataclass(frozen=True)
+class RenderedTrack:
+    """One R2 standalone-loop render (issue #43): int16 loop + staging report.
+
+    ``bus_lufs_after_db`` is the normalised bus excl. hiss measured
+    pre-trim/pre-ceiling (``TARGET_I_LUFS`` by construction);
+    ``pre_crush_lufs`` is the full mix (hiss incl.) after every
+    pre-crush gain; ``post_crush_lufs`` re-measures the final int16
+    loop with the S8 meter, so ``crush_shift_lu`` documents the crush
+    shift. ``gain_reduction_db`` is the S8 tanh-ceiling figure (0.0
+    when no waveshaper ran — attenuation is not GR). ``seam`` scores
+    the final pre-crush mix with the one S7 metric.
+    """
+
+    pcm: NDArray[np.int16]
+    label: str
+    sr: int
+    bus_lufs_before_db: float
+    bus_lufs_after_db: float
+    normalization_gain_db: float
+    hiss_rms_db_re_bus: float
+    hiss_scale_db: float
+    trim_db: float
+    common_db: float
+    tp_anchor_gain_db: float
+    post_crush_gain_db: float
+    ceiling_applied: bool
+    gain_reduction_db: float
+    pre_crush_lufs: float
+    post_crush_lufs: float
+    post_crush_true_peak_dbfs: float
+    seam: SeamMetrics
+
+    @property
+    def loop_length_samples(self) -> int:
+        """Exact loop length in samples (``len(pcm)``)."""
+        return int(self.pcm.size)
+
+    @property
+    def crush_shift_lu(self) -> float:
+        """Post-crush minus pre-crush integrated loudness (LU)."""
+        return self.post_crush_lufs - self.pre_crush_lufs
+
+
+def render_track(
+    schedule: SegmentSchedule,
+    *,
+    target_lufs: float = TARGET_I_LUFS,
+    report: TextIO | None = None,
+) -> RenderedTrack:
+    """Render one standalone loop (R2, issue #43) -> :class:`RenderedTrack`.
+
+    Staging, in order (state reset per track, DESIGN §11):
+
+    1. Bus variant: ``render_loop`` with ``gain_overrides={"hiss": 0.0}``
+       (the single S6 mechanism) measured with the S8 meter excl. hiss
+       and normalised to ``target_lufs`` (default ``TARGET_I_LUFS``),
+       re-measuring after the gain (the BS.1770 absolute gate can
+       shift a large boost; offline re-render is allowed, DESIGN §12).
+    2. Hiss: the full-gain variant minus the bus variant isolates the
+       hiss component (the mix is linear); it is rescaled so its RMS
+       sits at ``HISS_REL_RMS_DB`` re the normalised-bus RMS times the
+       schedule hiss gain (default 1.0), then added.
+    3. Schedule ``trim_db + common_db`` applied pre-crush (the caller
+       gains #36 deliberately left to R2; 0 by default single-track).
+    4. True-peak anchor at ``TRUE_PEAK_CEILING_DBTP``: tanh safety
+       ceiling only when the excess fits ``GR_MAX_DB``, linear
+       attenuation instead beyond that (see :func:`_anchor_true_peak`).
+    5. ``finalize`` (bitcrush-10, absolutely last, no dither), then a
+       bounded post-finalize TP backstop: if the crush moved the S8
+       true peak back over the ceiling, attenuate and re-finalize.
+
+    The result always carries ``label == HOOK_SKETCH_LABEL``; when
+    ``report`` is given (the CLI passes its stderr stream) one line
+    with the label and headline metrics is printed there too.
+
+    Raises ``ValueError`` for a non-finite target, a missing schedule
+    seed/tempo (via ``render_loop``), or a silent bus (LUFS -inf:
+    nothing to normalise). Non-finite renders raise in the S6/S7 path.
+    """
+    if (
+        isinstance(target_lufs, bool)
+        or not isinstance(target_lufs, (int, float))  # pyright: ignore[reportUnnecessaryIsInstance]
+        or not math.isfinite(target_lufs)
+    ):
+        raise ValueError(f"target_lufs: must be a finite number, got {target_lufs!r}")
+    target = float(target_lufs)
+    seed = schedule.seed
+    if seed is None:
+        raise ValueError(
+            "schedule.seed: required for render_track (derived in SegmentSchedule normally)"
+        )
+    sr = schedule.sr
+
+    def fresh_state() -> SynthState:
+        return SynthState(seed=hiss_seed(seed), sr=sr)
+
+    bus = render_loop(schedule, fresh_state(), gain_overrides={"hiss": 0.0})[0].astype(np.float64)
+    before_db = measure_loudness(bus, sr).integrated_lufs
+    if not math.isfinite(before_db):
+        raise ValueError(
+            "schedule: bus excl. hiss is silent (integrated -inf LUFS); "
+            "cannot normalise to target_lufs"
+        )
+    norm_gain_db = target - before_db
+    bus_norm = bus * _lin(norm_gain_db)
+    after_db = measure_loudness(bus_norm, sr).integrated_lufs
+    for _ in range(2):  # musso-cleanup: at most two correction passes (see docstring step 1)
+        error_db = target - after_db
+        if abs(error_db) <= _LUFS_CONVERGE_TOL_LU:
+            break
+        norm_gain_db += error_db
+        bus_norm = bus * _lin(norm_gain_db)
+        after_db = measure_loudness(bus_norm, sr).integrated_lufs
+
+    full = render_loop(schedule, fresh_state())[0].astype(np.float64)
+    hiss_raw = full - bus
+    hiss_gain = float(schedule.gains.hiss)
+    rms_bus = _rms(bus_norm)
+    rms_hiss_raw = _rms(hiss_raw)
+    if hiss_gain == 0.0 or rms_hiss_raw == 0.0 or rms_bus == 0.0:
+        hiss = np.zeros_like(bus_norm)
+        hiss_scale_db = -math.inf
+        hiss_rms_db = -math.inf
+    else:
+        target_rms = rms_bus * _lin(HISS_REL_RMS_DB) * hiss_gain
+        scale = target_rms / rms_hiss_raw
+        hiss = hiss_raw * scale
+        hiss_scale_db = 20.0 * math.log10(scale)
+        hiss_rms_db = 20.0 * math.log10(_rms(hiss) / rms_bus)
+
+    mix = bus_norm + hiss
+    trim_db = float(schedule.gains.trim_db)
+    common_db = float(schedule.gains.common_db)
+    if trim_db + common_db != 0.0:
+        mix = mix * _lin(trim_db + common_db)
+    mix, anchor_gain_db, ceiling_applied, gr_db = _anchor_true_peak(mix, sr)
+
+    def finalize_and_measure(pre: F64) -> tuple[NDArray[np.int16], float]:
+        pcm16 = finalize(pre)
+        # int16 FS mapping mirrors finalize (32767 = 1.0); meter reads float FS.
+        return pcm16, true_peak_dbfs(pcm16.astype(np.float64) / 32767.0, sr)
+
+    pcm, post_tp_db = finalize_and_measure(mix)
+    post_gain_db = 0.0
+    retries = 0
+    while post_tp_db > TRUE_PEAK_CEILING_DBTP and retries < _POST_CRUSH_TP_RETRIES:
+        cut_db = post_tp_db - TRUE_PEAK_CEILING_DBTP + _POST_CRUSH_TP_MARGIN_DB
+        mix = mix * _lin(-cut_db)
+        post_gain_db -= cut_db
+        retries += 1
+        pcm, post_tp_db = finalize_and_measure(mix)
+    if post_tp_db > TRUE_PEAK_CEILING_DBTP:
+        raise ValueError(
+            f"pcm: true-peak anchor did not converge to <= {TRUE_PEAK_CEILING_DBTP} dBTP "
+            f"after {_POST_CRUSH_TP_RETRIES} retries (still {post_tp_db} dBTP)"
+        )
+
+    pre_crush_db = measure_loudness(mix, sr).integrated_lufs
+    post_crush_db = measure_loudness(pcm.astype(np.float64) / 32767.0, sr).integrated_lufs
+    result = RenderedTrack(
+        pcm=pcm,
+        label=HOOK_SKETCH_LABEL,
+        sr=sr,
+        bus_lufs_before_db=float(before_db),
+        bus_lufs_after_db=float(after_db),
+        normalization_gain_db=float(norm_gain_db),
+        hiss_rms_db_re_bus=float(hiss_rms_db),
+        hiss_scale_db=float(hiss_scale_db),
+        trim_db=trim_db,
+        common_db=common_db,
+        tp_anchor_gain_db=float(anchor_gain_db),
+        post_crush_gain_db=float(post_gain_db),
+        ceiling_applied=ceiling_applied,
+        gain_reduction_db=float(gr_db),
+        pre_crush_lufs=float(pre_crush_db),
+        post_crush_lufs=float(post_crush_db),
+        post_crush_true_peak_dbfs=float(post_tp_db),
+        seam=seam_metrics(mix, sr),
+    )
+    if report is not None:
+        print(
+            f"{HOOK_SKETCH_LABEL} | bus {before_db:.2f} -> {after_db:.2f} LUFS "
+            f"(target {target:.2f}), hiss {hiss_rms_db:.1f} dB re bus RMS, "
+            f"GR {gr_db:.2f} dB, post-crush TP {post_tp_db:.2f} dBTP, "
+            f"seam passed={result.seam.passed}",
+            file=report,
+        )
+    return result
+
+
 __all__ = [
     "FINALIZE_BITS",
+    "GR_MAX_DB",
+    "HISS_REL_RMS_DB",
+    "HOOK_SKETCH_LABEL",
     "SEAM_BAND_HI_HZ",
     "SEAM_BAND_LO_HZ",
     "SEAM_INTERNAL_PERCENTILE",
@@ -574,10 +862,14 @@ __all__ = [
     "SEAM_MAX_SECOND_DIFF_FS",
     "SEAM_WRAP_HALF_S",
     "SEAM_XF_S",
+    "TARGET_I_LUFS",
+    "TRUE_PEAK_CEILING_DBTP",
+    "RenderedTrack",
     "SeamMetrics",
     "apply_seam",
     "finalize",
     "render_loop",
     "render_range",
+    "render_track",
     "seam_metrics",
 ]
