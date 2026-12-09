@@ -308,6 +308,15 @@ sign-offs block any task):
 - RMVPE trigger: BP-only recall <8/10 against the hook gate above →
   RMVPE spike first, before any torch spike (08 C2).
 - Seam/loudness/perf gates per C-05, C-14, V-tasks (#53–#60).
+- V2 (#54) verdict through the production pipeline
+  (`tools/spikes/bench_ref.py`, gates above unchanged): note-F1
+  10/10 PASS, BPM/bar 9/10 PASS (drift fixture f10 the only miss),
+  hook 0/10 FAIL — the C-11 <32 s whole-file rule yields IoU ≈0.25
+  against the 2-bar GT hook, and the A2 search diagnostic finds no
+  candidates (hook repeat 3.4–5.8 s < 8 s min run). The hook miss
+  is routed to V2c (#56); routed-but-unresolved does not close V2
+  for V6, which needs a pass or an explicit waiver. Tonic exact
+  4/10, reported separately with no gate.
 
 ## Legal scope (08 M3)
 
