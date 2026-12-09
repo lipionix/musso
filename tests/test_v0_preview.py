@@ -76,7 +76,10 @@ def test_renders_audible_preview(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert channels == 1
     assert width == 2
     assert rate == SR == 22050
-    assert 8.0 <= frames / rate <= 16.0
+    # R4 (#46) replaced the V0 preview as the CLI default path: the loop is
+    # now units repeated to >=32 s (closest to 64 s, DESIGN C-22), not the
+    # preview's 8-16 s excerpt. preview.py itself is untouched (#106 gate).
+    assert 32.0 <= frames / rate <= 128.0
     assert np.all(np.isfinite(pcm.astype(np.float64)))
     assert np.any(pcm != 0)
     peak = int(np.max(np.abs(pcm.astype(np.int32))))

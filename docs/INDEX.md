@@ -27,7 +27,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.cli (`src/musso/cli.py`)
 
 - Public symbols: main
-- Tests: tests/test_doctor.py, tests/test_v0_preview.py
+- Tests: tests/test_doctor.py, tests/test_r4_cli.py, tests/test_v0_preview.py
 
 ## musso.constants (`src/musso/constants.py`)
 
@@ -47,7 +47,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.loudness (`src/musso/loudness.py`)
 
 - Public symbols: LoudnessMeasurement, gain_reduction_db, integrated_lufs, k_weighting_coefficients, measure_loudness, peak_dbfs, true_peak_dbfs
-- Tests: tests/test_calibration.py, tests/test_collection_loudness.py, tests/test_longform.py, tests/test_loudness.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_sr_ab.py, tests/test_validate_seam.py
+- Tests: tests/test_calibration.py, tests/test_collection_loudness.py, tests/test_longform.py, tests/test_loudness.py, tests/test_r4_cli.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_sr_ab.py, tests/test_validate_seam.py
 
 ## musso.model (`src/musso/model.py`)
 
@@ -78,6 +78,11 @@ grep the symbol, or read the section banners in large modules).
 
 - Public symbols: Segment, Sidecar, SidecarValidationError, Tonic, TonicCandidate, append_segment, load, load_for_hash, load_or_discard, save, sidecar_path, validate
 - Tests: tests/test_analysis_candidates.py, tests/test_analysis_coarse.py, tests/test_analysis_tonic.py, tests/test_confidence.py, tests/test_generic_tier.py, tests/test_grid.py, tests/test_plan.py, tests/test_schedule.py, tests/test_segment_stats.py, tests/test_sidecar.py, tests/test_tempo.py, tests/test_tempo_refine.py
+
+## musso.single (`src/musso/single.py`)
+
+- Public symbols: SingleTrackError, run_single_track
+- Tests: —
 
 ## musso.synth (`src/musso/synth/__init__.py`)
 

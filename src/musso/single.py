@@ -1,0 +1,575 @@
+"""Single-track pipeline (R4, issue #46): the thin ``musso FILE`` slice.
+
+``decode_once`` (F3 cache) -> sidecar cache lookup (F4) -> on a miss,
+whole-track analysis A1-A6 as available (missing transcription degrades
+per the A6 grid, never fatal) -> ``plan_track`` (R1/R3) -> ``render_track``
+(R2, stderr report) -> ``recall_check`` (R2b) -> atomic WAV write.
+
+Refusals (too short / silent / corrupt, existing output without ``-f``)
+raise :class:`SingleTrackError`; the CLI maps it to exit 1 with no
+traceback. The rendered loop's plan comes from a sidecar keyed by PCM
+hash, so an immediate re-run reuses analysis and transcription wholesale
+(no re-analysis, same seed, identical bytes). The rendered WAV is also
+cached beside the sidecar, so a cache-hit re-run skips the render too
+(the DESIGN cache-hit gate measures the whole re-run).
+
+Whole-file rule (C-11): inputs < 32 s are the segment, no search; at
+>= 32 s the A2 rank-1 candidate wins (first-24 s fallback when the
+search is empty, the V0 preview's wiring). The loop-ready phrase is
+persisted in ``sidecar.chosen`` (the plain-dict extension point R1
+reserved) so a cache hit can re-plan without re-transcribing.
+Collection dispatch (multiple inputs, directories) is C5's (#51); this
+module handles exactly one track.
+"""
+
+import json
+import math
+import os
+import sys
+import wave
+from collections.abc import Callable
+from pathlib import Path
+from typing import TextIO, cast
+
+import numpy as np
+
+from musso import cache as cache_mod
+from musso.analysis import (
+    WHOLE_FILE_MAX_S,
+    RefinedTempo,
+    analyze_coarse,
+    analyze_tonic_tuning,
+    bass_hint_agreement_from_hints,
+    confidence_grid,
+    contour_voiced_fraction,
+    estimate_tempo_from_pcm,
+    recall_check,
+    refine_tempo,
+    segment_candidates,
+    segment_stats,
+    store_confidence_grid,
+    store_refined_tempo,
+    store_segment_candidates,
+    store_segment_stats,
+)
+from musso.decode import DecodeError, DecodeResult, decode_once
+from musso.schedule import plan_track
+from musso.sidecar import (
+    Segment as SidecarSegment,
+)
+from musso.sidecar import (
+    Sidecar,
+    Tonic,
+    TonicCandidate,
+    load_or_discard,
+    sidecar_path,
+)
+from musso.sidecar import (
+    save as save_sidecar,
+)
+from musso.synth import HOOK_SKETCH_LABEL, TARGET_I_LUFS, render_track
+from musso.synth.render import RenderedTrack
+from musso.transcription import (
+    NoteEvent,
+    ProcessedLine,
+    contour_from_sidecar,
+    contour_to_sidecar,
+    postprocess,
+    transcribe,
+)
+from musso.transcription import (
+    melody_confidence as melody_confidence_score,
+)
+
+__all__ = ["SingleTrackError", "run_single_track"]
+
+FALLBACK_SEGMENT_S = 24.0  # >=32 s with an empty A2 search: first 24 s (V0 wiring)
+_PHRASE_KEY = "r4_phrase"
+_PITCH_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+
+
+class SingleTrackError(Exception):
+    """Refusal or pipeline failure the CLI reports without a traceback."""
+
+
+def _fmt_hms(seconds: float) -> str:
+    total = int(seconds)
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def _chosen_record(sidecar: Sidecar) -> SidecarSegment | None:
+    """The segment ``plan_track`` will plan from (chosen record, else rank-1)."""
+    chosen = sidecar.chosen.get("chosen_segment")
+    if isinstance(chosen, dict):
+        chosen_map = cast(dict[str, object], chosen)
+        start = chosen_map.get("start_s")
+        end = chosen_map.get("end_s")
+        if (
+            isinstance(start, (int, float))
+            and not isinstance(start, bool)
+            and (isinstance(end, (int, float)) and not isinstance(end, bool))
+        ):
+            for record in sidecar.segments:
+                if (
+                    abs(record.start_s - float(start)) < 1e-9
+                    and abs(record.end_s - float(end)) < 1e-9
+                ):
+                    return record
+
+    def rank_key(record: SidecarSegment) -> tuple[int, float, float]:
+        if record.score is None:
+            return (1, 0.0, record.start_s)
+        return (0, -record.score, record.start_s)
+
+    return min(sidecar.segments, key=rank_key) if sidecar.segments else None
+
+
+def _phrase_to_chosen(phrase: ProcessedLine) -> dict[str, object]:
+    return {
+        "notes": [[note.start, note.duration, note.midi, note.confidence] for note in phrase.notes],
+        "phrase_len_s": phrase.phrase_len_s,
+        "transpose_st": phrase.transpose_st,
+        "min_gap_s": phrase.min_gap_s,
+    }
+
+
+def _phrase_from_chosen(chosen: dict[str, object]) -> ProcessedLine | None:
+    """Rebuild the persisted phrase, or ``None`` when absent/malformed."""
+    raw_obj: object = chosen.get(_PHRASE_KEY)
+    if not isinstance(raw_obj, dict):
+        return None
+    raw = cast(dict[str, object], raw_obj)
+    notes_raw = raw.get("notes")
+    phrase_len = raw.get("phrase_len_s")
+    transpose = raw.get("transpose_st")
+    min_gap = raw.get("min_gap_s")
+    if not isinstance(notes_raw, list):
+        return None
+    if (
+        isinstance(phrase_len, bool)
+        or not isinstance(phrase_len, (int, float))
+        or not math.isfinite(float(phrase_len))
+        or float(phrase_len) < 0.0
+    ):
+        return None
+    if isinstance(transpose, bool) or not isinstance(transpose, int):
+        return None
+    if (
+        isinstance(min_gap, bool)
+        or not isinstance(min_gap, (int, float))
+        or not math.isfinite(float(min_gap))
+        or float(min_gap) < 0.0
+    ):
+        return None
+    notes: list[NoteEvent] = []
+    for row in cast(list[object], notes_raw):
+        if not isinstance(row, list) or len(cast(list[object], row)) != 4:
+            return None
+        values = cast(list[object], row)
+        start, duration, midi, confidence = values
+        if (
+            isinstance(start, bool)
+            or isinstance(duration, bool)
+            or isinstance(confidence, bool)
+            or not isinstance(start, (int, float))
+            or not isinstance(duration, (int, float))
+            or not isinstance(confidence, (int, float))
+            or isinstance(midi, bool)
+            or not isinstance(midi, int)
+            or not 0 <= midi <= 127
+            or not math.isfinite(float(start))
+            or float(start) < 0.0
+            or not math.isfinite(float(duration))
+            or float(duration) < 0.0
+            or not math.isfinite(float(confidence))
+            or float(confidence) < 0.0
+        ):
+            return None
+        notes.append(
+            NoteEvent(
+                start=float(start),
+                duration=float(duration),
+                midi=int(midi),
+                confidence=float(confidence),
+            )
+        )
+    return ProcessedLine(
+        notes=tuple(notes),
+        phrase_len_s=float(phrase_len),
+        transpose_st=int(transpose),
+        min_gap_s=float(min_gap),
+    )
+
+
+def _load_cached(
+    decoded: DecodeResult, resolved_cache: Path
+) -> tuple[Sidecar, SidecarSegment, ProcessedLine] | None:
+    """Sidecar + chosen record + phrase on a usable cache hit, else ``None``."""
+    path = sidecar_path(resolved_cache, decoded.pcm_hash)
+    if not path.is_file():
+        return None
+    sidecar = load_or_discard(path)
+    if sidecar is None or sidecar.tonic is None:
+        return None
+    if abs(sidecar.duration_s - decoded.duration_s) > 1e-6:
+        return None
+    record = _chosen_record(sidecar)
+    if record is None or record.rung is None:
+        return None
+    if record.tempo_bpm is None or record.bar_phase_s is None or record.unit_bars is None:
+        return None
+    phrase = _phrase_from_chosen(sidecar.chosen)
+    if phrase is None:
+        return None
+    return sidecar, record, phrase
+
+
+def _build_sidecar(
+    decoded: DecodeResult, resolved_cache: Path, say: Callable[[str], None]
+) -> tuple[Sidecar, SidecarSegment, ProcessedLine]:
+    """Cold path: A1-A6 over the decoded PCM, persisted to the sidecar cache."""
+    report = say
+    pcm = decoded.pcm
+    sr = decoded.sample_rate
+    coarse = analyze_coarse(pcm, sample_rate=sr)
+    key = analyze_tonic_tuning(coarse)
+
+    tonic: Tonic
+    tonic_fallback = False
+    if key.tonic.tonic_pc is None or key.tonic.mode is None or len(key.tonic.top2) < 2:
+        tonic_fallback = True
+        tonic = Tonic(
+            tonic_pc=0,
+            mode="major",
+            top2=(
+                TonicCandidate(tonic_pc=0, mode="major", correlation=0.0),
+                TonicCandidate(tonic_pc=0, mode="minor", correlation=0.0),
+            ),
+            margin=0.0,
+        )
+    else:
+        top1, top2 = key.tonic.top2[0], key.tonic.top2[1]
+        tonic = Tonic(
+            tonic_pc=key.tonic.tonic_pc,
+            mode=key.tonic.mode,
+            top2=(
+                TonicCandidate(
+                    tonic_pc=top1.tonic_pc, mode=top1.mode, correlation=top1.correlation
+                ),
+                TonicCandidate(
+                    tonic_pc=top2.tonic_pc, mode=top2.mode, correlation=top2.correlation
+                ),
+            ),
+            margin=key.tonic.margin,
+        )
+
+    sidecar = Sidecar(
+        pcm_hash=decoded.pcm_hash,
+        duration_s=decoded.duration_s,
+        peaks=[(float(row[0]), float(row[1])) for row in decoded.peaks],
+        tuning_cents=key.tuning_cents,
+        tonic=tonic,
+    )
+
+    # Segment choice (C-11 whole-file rule, else A2 rank-1).
+    if decoded.duration_s < WHOLE_FILE_MAX_S:
+        record = sidecar.append_segment(0.0, decoded.duration_s, source="auto")
+        sidecar.chosen["chosen_segment"] = {
+            "start_s": 0.0,
+            "end_s": decoded.duration_s,
+            "edge": False,
+            "score": None,
+            "centroid_hz": None,
+        }
+    else:
+        chosen = store_segment_candidates(sidecar, segment_candidates(coarse))
+        if chosen is None:
+            record = sidecar.append_segment(
+                0.0, min(FALLBACK_SEGMENT_S, decoded.duration_s), source="auto"
+            )
+            sidecar.chosen["chosen_segment"] = {
+                "start_s": record.start_s,
+                "end_s": record.end_s,
+                "edge": False,
+                "score": None,
+                "centroid_hz": None,
+            }
+        else:
+            record = next(
+                item
+                for item in sidecar.segments
+                if item.start_s == chosen.start_s and item.end_s == chosen.end_s
+            )
+    segment_duration_s = record.end_s - record.start_s
+
+    # A4 flux tempo on the segment, then A4b refinement from BP notes.
+    flux = estimate_tempo_from_pcm(pcm, start_s=record.start_s, end_s=record.end_s, sample_rate=sr)
+    lo = int(round(record.start_s * sr))
+    hi = int(round(record.end_s * sr))
+    chunk = pcm[lo:hi]
+    if chunk.size == 0:
+        raise SingleTrackError(f"empty segment {record.start_s}-{record.end_s} s has no audio")
+    transcription = transcribe(chunk, sr)
+
+    bass_agreement: float | None = None
+    key_disagreement = False
+    if transcription is not None:
+        refined = refine_tempo(flux, transcription.notes, duration_s=segment_duration_s)
+        store_refined_tempo(record, refined)
+        winner = refined.estimate
+        stats = segment_stats(
+            transcription,
+            winner,
+            tuning_cents=key.tuning_cents,
+            tonic=key.tonic if key.tonic.tonic_pc is not None else None,
+        )
+        store_segment_stats(sidecar, record, stats)
+        phrase = postprocess(
+            transcription.notes,
+            bar_period_s=4.0 * 60.0 / winner.tempo_bpm,
+            bar_phase_s=winner.bar_phase_s,
+        )
+        record.melody_confidence = melody_confidence_score(transcription, segment_duration_s)
+        contour_f0, contour_voiced = contour_from_sidecar(contour_to_sidecar(transcription))
+        record.contour_f0_hz = list(contour_f0)
+        record.contour_voiced = list(contour_voiced)
+        bass_agreement = bass_hint_agreement_from_hints(stats.bass_root_hints)
+        key_disagreement = stats.key_disagreement
+    else:
+        report("warning: transcription unavailable; degrading per confidence grid")
+        store_refined_tempo(
+            record,
+            RefinedTempo(estimate=flux, source="flux", flux_estimate=flux),
+        )
+        winner = flux
+        phrase = postprocess(())
+
+    grid = confidence_grid(
+        melody_confidence=record.melody_confidence,
+        contour_voiced_fraction=contour_voiced_fraction(record.contour_voiced),
+        tonic_margin=key.tonic.margin,
+        bass_hint_agreement=bass_agreement,
+        key_disagreement=key_disagreement,
+        edge=record.edge,
+        tuning_cents=key.tuning_cents,
+        tempo_confidence=winner.tempo_confidence,
+    )
+    store_confidence_grid(sidecar, record, grid)
+    sidecar.chosen[_PHRASE_KEY] = _phrase_to_chosen(phrase)
+    if tonic_fallback:
+        report("warning: tonic undetermined; assuming C major")
+    save_sidecar(sidecar, base=resolved_cache)
+    return sidecar, record, phrase
+
+
+def _write_wav(path: Path, pcm: np.ndarray, sample_rate: int) -> None:
+    """Atomic mono int16 WAV write (tmp beside the target, then replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with wave.open(str(tmp), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(sample_rate)
+            wav.writeframes(pcm.astype("<i2", copy=False).tobytes())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _artifact_paths(cache_base: Path, pcm_hash: str) -> tuple[Path, Path]:
+    """Rendered-WAV + report-meta cache paths beside the sidecar."""
+    directory = cache_mod.by_pcm_hash_dir(cache_base)
+    return directory / f"{pcm_hash}.wav", directory / f"{pcm_hash}.render.json"
+
+
+def _read_wav_pcm(path: Path, expected_sr: int) -> np.ndarray | None:
+    try:
+        with wave.open(str(path), "rb") as wav:
+            if (
+                wav.getnchannels() != 1
+                or wav.getsampwidth() != 2
+                or wav.getframerate() != expected_sr
+                or wav.getnframes() == 0
+            ):
+                return None
+            raw = wav.readframes(wav.getnframes())
+    except (wave.Error, OSError):
+        return None
+    pcm = np.frombuffer(raw, dtype="<i2")
+    return pcm.copy() if pcm.size else None
+
+
+def _load_artifact(cache_base: Path, pcm_hash: str, *, sr: int) -> tuple[np.ndarray, str] | None:
+    """Cached render on a valid hit: ``(pcm, hook report line)`` else ``None``."""
+    wav_path, meta_path = _artifact_paths(cache_base, pcm_hash)
+    if not wav_path.is_file() or not meta_path.is_file():
+        return None
+    try:
+        meta_obj: object = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta_obj, dict):
+        return None
+    meta = cast(dict[str, object], meta_obj)
+    if meta.get("sr") != sr:
+        return None
+    grid_label = meta.get("grid_label")
+    if grid_label is not None and not isinstance(grid_label, str):
+        return None
+    numbers: dict[str, float] = {}
+    for field in ("bus_before", "bus_after", "hiss_db", "gr_db", "tp_db"):
+        value = meta.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(float(value)):
+            return None
+        numbers[field] = float(value)
+    seam_passed = meta.get("seam_passed")
+    if not isinstance(seam_passed, bool):
+        return None
+    pcm = _read_wav_pcm(wav_path, sr)
+    if pcm is None:
+        return None
+    prefix = f"{grid_label} | " if isinstance(grid_label, str) and grid_label else ""
+    line = (
+        f"{prefix}{HOOK_SKETCH_LABEL} | bus {numbers['bus_before']:.2f} -> "
+        f"{numbers['bus_after']:.2f} LUFS (target {TARGET_I_LUFS:.2f}), "
+        f"hiss {numbers['hiss_db']:.1f} dB re bus RMS, GR {numbers['gr_db']:.2f} dB, "
+        f"post-crush TP {numbers['tp_db']:.2f} dBTP, seam passed={seam_passed}"
+    )
+    return pcm, line
+
+
+def _store_artifact(cache_base: Path, pcm_hash: str, rendered: RenderedTrack) -> None:
+    """Cache the rendered WAV + the fields its stderr report line needs."""
+    wav_path, meta_path = _artifact_paths(cache_base, pcm_hash)
+    sr = rendered.sr
+    _write_wav(wav_path, rendered.pcm, sr)
+    meta: dict[str, object] = {
+        "sr": sr,
+        "grid_label": rendered.grid_label,
+        "bus_before": float(rendered.bus_lufs_before_db),
+        "bus_after": float(rendered.bus_lufs_after_db),
+        "hiss_db": float(rendered.hiss_rms_db_re_bus),
+        "gr_db": float(rendered.gain_reduction_db),
+        "tp_db": float(rendered.post_crush_true_peak_dbfs),
+        "seam_passed": bool(rendered.seam.passed),
+    }
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = meta_path.with_name(meta_path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(meta), encoding="utf-8")
+        os.replace(tmp, meta_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def run_single_track(
+    input_path: str | Path,
+    output_path: str | Path | None = None,
+    *,
+    force: bool = False,
+    report: TextIO | None = None,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Render one input file to its standalone loop; return the output path.
+
+    ``output_path=None`` defaults to ``<stem>.musso<suffix>.wav`` in the
+    current directory, the suffix from the effective (post-recall) rung.
+    Raises :class:`SingleTrackError` on refusal; decode failures surface
+    with their decode message verbatim.
+    """
+    stream = sys.stderr if report is None else report
+
+    def say(line: str) -> None:
+        print(line, file=stream)
+
+    explicit_target = Path(output_path) if output_path is not None else None
+    if explicit_target is not None and explicit_target.exists() and not force:
+        raise SingleTrackError(f"output exists: {explicit_target} (use -f to overwrite)")
+
+    try:
+        decoded = decode_once(input_path, cache_dir=cache_dir)
+    except DecodeError as exc:
+        raise SingleTrackError(str(exc)) from exc
+
+    resolved_cache = cache_dir if cache_dir is not None else cache_mod.cache_dir()
+    cached = _load_cached(decoded, resolved_cache)
+    if cached is not None:
+        sidecar, record, phrase = cached
+        say(f"cache: sidecar hit ({decoded.pcm_hash[:16]}...), reusing analysis")
+    else:
+        say("cache: sidecar miss, computing analysis")
+        sidecar, record, phrase = _build_sidecar(decoded, resolved_cache, say)
+
+    schedule = plan_track(sidecar, phrase)
+    artifact = (
+        _load_artifact(resolved_cache, decoded.pcm_hash, sr=schedule.sr)
+        if cached is not None
+        else None
+    )
+    rendered_pcm: np.ndarray
+    rendered_sr: int
+    if artifact is not None:
+        rendered_pcm, hook_line = artifact
+        rendered_sr = schedule.sr
+        say("cache: rendered artifact hit, reusing WAV")
+        say(hook_line)
+    else:
+        rendered = render_track(schedule, report=stream)
+        rendered_pcm = rendered.pcm
+        rendered_sr = rendered.sr
+        try:
+            _store_artifact(resolved_cache, decoded.pcm_hash, rendered)
+        except OSError as exc:
+            say(f"warning: could not cache rendered artifact: {exc}")
+    rung = schedule.rung if schedule.rung is not None else "L2"
+    recall = recall_check(schedule, phrase.notes, rung, report=stream)
+
+    if explicit_target is not None:
+        target = explicit_target
+    else:
+        target = Path.cwd() / f"{Path(input_path).stem}.musso{recall.filename_suffix}.wav"
+    if target.exists() and not force:
+        raise SingleTrackError(f"output exists: {target} (use -f to overwrite)")
+
+    tonic = sidecar.tonic
+    tonic_name = _PITCH_NAMES[tonic.tonic_pc] if tonic is not None else "?"
+    tonic_mode = tonic.mode if tonic is not None else "?"
+    whole = decoded.duration_s < WHOLE_FILE_MAX_S
+    say(
+        f"segment: {_fmt_hms(record.start_s)}–{_fmt_hms(record.end_s)} "
+        f"({record.start_s:.2f}-{record.end_s:.2f} s{', whole file' if whole else ''})"
+    )
+    say(f"tonic: {tonic_name} {tonic_mode}")
+    say(
+        f"rung: {recall.effective_rung} "
+        f"(grid melody={schedule.melody_source} harmony={schedule.harmony_source} "
+        f"rung={rung}) transpose: {schedule.transpose_st} st"
+    )
+    if schedule.tempo.tempo_bpm is not None:
+        say(
+            f"tempo: {schedule.tempo.tempo_bpm:.1f} bpm, unit {schedule.tempo.unit_bars} bars, "
+            f"phase {schedule.tempo.bar_phase_s:.3f} s"
+        )
+    say(f"loop: {schedule.loop_length_samples / rendered_sr:.2f} s")
+    if record.tuning_offset:
+        say("warning: tuning offset beyond grid threshold")
+    if record.low_tempo_confidence:
+        say("warning: low tempo confidence")
+    if record.edge:
+        say("warning: chosen segment touches a track edge")
+    if recall.effective_rung in ("L0", "L1") or recall.downgraded or record.low_tempo_confidence:
+        say(
+            "recovery: re-run on a trimmed copy containing the hook "
+            f"({_fmt_hms(record.start_s)}–{_fmt_hms(record.end_s)}) "
+            "for a different segment"
+        )
+    _write_wav(target, rendered_pcm, rendered_sr)
+    say(f"output: {target}")
+    return target
