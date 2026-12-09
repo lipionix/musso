@@ -1,0 +1,82 @@
+{
+  "int16": {
+    "encoding": "sha256 of little-endian int16 bytes of finalize(render_loop(fixture))",
+    "samples": 176400,
+    "sha256": "3b57d562b7b1bcdfe9d65846e4672d3298b011739648f8ececf549eb2056904d"
+  },
+  "issue": 41,
+  "metrics": {
+    "loudness_post_finalize": {
+      "integrated_lufs": -12.868951847469056,
+      "sample_peak_dbfs": -0.00026507636037961915,
+      "true_peak_dbfs": 0.012057017041146523
+    },
+    "loudness_pre_crush": {
+      "integrated_lufs": -12.86871246197331,
+      "sample_peak_dbfs": 0.1309640073306633,
+      "true_peak_dbfs": 0.13649138236173364
+    },
+    "seam": {
+      "band_pass": true,
+      "band_rms_internal_p99_dbfs": -39.1447492442769,
+      "band_rms_wrap_dbfs": -44.3376462260711,
+      "passed": true,
+      "second_diff_internal_p99_fs": 0.11717471998184921,
+      "second_diff_pass": true,
+      "second_diff_wrap_fs": 0.10916732251644135
+    }
+  },
+  "name": "s11-calibration-fixture",
+  "provenance": {
+    "generated_by": "tools/calibration_gen.py via tests/test_calibration.py (issue #41)",
+    "reference_artifacts": {
+      "js_harness": "none in repo (no .js/.ts files); external reference removed by owner decision recorded in issue #41 Scope",
+      "tests/fixtures/golden/primitives.json": "DESIGN-spec primitive goldens from tools/golden_gen.py (#5); the only independent-spec reference in repo",
+      "tests/fixtures/voice_refs.json": "self-generated musso voice refs (#35); NOT a JS harness"
+    },
+    "regen": "uv run python tools/calibration_gen.py (deliberate re-freeze only)",
+    "rerun": "uv run pytest tests/test_calibration.py",
+    "threshold_notes": "Seam ceilings are the SEAM_MAX_* starter constants (P0.8 owns). Loudness tolerance/ceiling are freeze thresholds around the measured fixture values, not DESIGN spec targets (#43 owns -18 LUFS)."
+  },
+  "schedule": {
+    "density_target": 0.5,
+    "gains": {
+      "bass": 0.8,
+      "common_db": 0.0,
+      "hiss": 1.0,
+      "lead": 0.4,
+      "pad": 1.2,
+      "trim_db": 0.0
+    },
+    "key": {
+      "mode": "minor",
+      "tonic_pc": 9
+    },
+    "lead_darkness": 0.6,
+    "loop_length_samples": 176400,
+    "loop_repeats": 1,
+    "pcm_hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "register_centre": 69.0,
+    "seed": 17954674320820751271,
+    "segment": {
+      "edge": false,
+      "end_s": 8.0,
+      "rank": 0,
+      "start_s": 0.0
+    },
+    "tempo": {
+      "bar_phase_s": 0.0,
+      "tempo_bpm": 120.0,
+      "unit_bars": 4
+    },
+    "tempo_bpm": 120.0
+  },
+  "schedule_file": "tests/fixtures/calibration_schedule.json",
+  "sr": 22050,
+  "thresholds": {
+    "loudness_tolerance_lu": 0.05,
+    "loudness_true_peak_max_dbfs": 1.0,
+    "seam_band_max_dbfs": -40.0,
+    "seam_second_diff_max_fs": 1.0
+  }
+}
