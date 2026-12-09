@@ -30,8 +30,9 @@ Consumers: A2 works on ``aggregated.chroma`` and averages
 
 import logging
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, TextIO, cast
 
 import numpy as np
 import scipy.signal  # pyright: ignore[reportMissingTypeStubs]  # scipy ships no stubs
@@ -2402,6 +2403,279 @@ def store_confidence_grid(sidecar: "Sidecar", segment: "Segment", grid: Confiden
     segment.bass_hint_agreement = grid.bass_hint_agreement
     segment.tuning_offset = grid.tuning_offset
     segment.low_tempo_confidence = grid.low_tempo_confidence
+
+
+# --- R2b: per-track recall check (issue #44) --------------------------------
+# Appended after A6; the A6 grid above is untouched -- the grid cell itself
+# never changes here. R2b runs AFTER a track's loop is rendered
+# (:func:`musso.synth.render_track`): it compares the schedule's lead
+# melody (what was rendered) against the source segment's T2.3 line
+# (what was intended) as loop-local pitch-class sequences. This checks
+# the render realised the plan, not transcription quality -- that is
+# V2's gate. On failure the effective rung LABEL drops one step
+# (filename suffix + stderr line); the schedule is never mutated and
+# nothing is ever re-rendered with different notes.
+
+if TYPE_CHECKING:  # noqa: E402
+    from musso.schedule import SegmentSchedule  # noqa: E402
+    from musso.transcription import NoteEvent  # noqa: E402
+
+__all__ += [
+    "RECALL_F1_MIN",
+    "RECALL_ONSET_TOL_S",
+    "RecallResult",
+    "pitch_class_f1",
+    "recall_check",
+]
+
+# DESIGN constants table, "Recall check (R2b)" row (#44): starter
+# threshold, calibration owner V2/V6 (same status as the TARGET_I_LUFS
+# starter in synth R2).
+RECALL_F1_MIN = 0.5  # fail iff pitch-class F1 < 0.5 on present notes
+RECALL_ONSET_TOL_S = 0.05  # onset match window +-50 ms, loop-local
+_RECALL_DOWNGRADE: dict[str, str] = {"L2": "L1", "L1": "L0", "L0": "L0"}
+
+
+@dataclass(frozen=True)
+class RecallResult:
+    """R2b outcome for one rendered track (issue #44).
+
+    ``f1`` is ``None`` when the source line had no notes -- nothing was
+    intended, so nothing can be recalled and the check passes by
+    definition. ``effective_rung`` is the LABEL rung after the one-step
+    downgrade on failure (floored at L0); ``original_rung`` is the A6
+    grid rung, unchanged. :meth:`to_dict` is the recordable payload: no
+    manifest/sidecar writer exists yet and ``segments.rung`` stays the
+    grid rung, so the calling render orchestration records this dict
+    (sidecar/manifest) rather than overwriting the grid cell.
+    """
+
+    f1: float | None
+    passed: bool
+    original_rung: str
+    effective_rung: str
+    expected_notes: int
+    rendered_notes: int
+
+    def __post_init__(self) -> None:
+        rung_filename_suffix(self.original_rung)
+        rung_filename_suffix(self.effective_rung)
+        if self.f1 is not None and (not math.isfinite(self.f1) or not 0.0 <= self.f1 <= 1.0):
+            raise ValueError(f"recall f1 must be in [0, 1] or None, got {self.f1!r}")
+        if self.expected_notes < 0 or self.rendered_notes < 0:
+            raise ValueError("recall note counts must be >= 0")
+
+    @property
+    def downgraded(self) -> bool:
+        """True iff the effective rung sits below the grid rung."""
+        return self.effective_rung != self.original_rung
+
+    @property
+    def filename_suffix(self) -> str:
+        """Output filename suffix for the EFFECTIVE rung (L2 ``""``)."""
+        return rung_filename_suffix(self.effective_rung)
+
+    @property
+    def report_line(self) -> str | None:
+        """The stderr line on failure (``None`` on pass/skip)."""
+        if self.passed or self.f1 is None:
+            return None
+        return (
+            f"recall low: F1={self.f1:.2f} (min {RECALL_F1_MIN:.2f}) "
+            f"rung {self.original_rung}->{self.effective_rung}"
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        """Manifest/sidecar-ready record of this check."""
+        return {
+            "recall_f1": self.f1,
+            "recall_passed": self.passed,
+            "rung_original": self.original_rung,
+            "rung_effective": self.effective_rung,
+            "filename_suffix": self.filename_suffix,
+            "recall_expected_notes": self.expected_notes,
+            "recall_rendered_notes": self.rendered_notes,
+        }
+
+
+def _check_note_list(notes: Sequence["NoteEvent"], name: str) -> None:
+    for i, note in enumerate(notes):
+        start: object = note.start
+        if (
+            isinstance(start, bool)
+            or not isinstance(start, int | float)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or not math.isfinite(start)
+            or start < 0.0
+        ):
+            raise ValueError(f"{name}[{i}].start must be finite and >= 0, got {note.start!r}")
+        midi: object = note.midi
+        if (
+            isinstance(midi, bool)
+            or not isinstance(midi, int)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or not 0 <= midi <= 127
+        ):
+            raise ValueError(f"{name}[{i}].midi must be an int in [0, 127], got {note.midi!r}")
+
+
+def _pair_f1(
+    expected: list[tuple[float, int]], rendered: list[tuple[float, int]], tol_s: float
+) -> float:
+    """Greedy pitch-class F1 over ``(start_s, pc)`` pairs (mir_eval-style).
+
+    Ported from the ``tools/note_f1.py`` machinery (canonical successor:
+    ``tests/helpers.pitch_class_f1``): greedy by expected onset (sorted),
+    a rendered note matches when its onset is within ``tol_s`` and its
+    pitch class is equal; each rendered note matches at most once, and
+    the nearest onset wins. Both lists empty scores 1.0; exactly one
+    empty scores 0.0.
+    """
+    if not expected and not rendered:
+        return 1.0
+    if not expected or not rendered:
+        return 0.0
+    used = [False] * len(rendered)
+    matches = 0
+    for start_s, pc in sorted(expected):
+        best_index: int | None = None
+        best_dt = tol_s + 1e-9  # musso-cleanup: epsilon keeps the +-50 ms boundary inclusive
+        for index, (pred_start, pred_pc) in enumerate(rendered):
+            if used[index] or pred_pc != pc:
+                continue
+            dt = abs(pred_start - start_s)
+            if dt <= tol_s + 1e-9 and (best_index is None or dt < best_dt):
+                best_index = index
+                best_dt = dt
+        if best_index is not None:
+            used[best_index] = True
+            matches += 1
+    precision = matches / len(rendered)
+    recall = matches / len(expected)
+    return 2 * precision * recall / (precision + recall) if precision + recall > 0 else 0.0
+
+
+def pitch_class_f1(
+    expected: Sequence["NoteEvent"],
+    rendered: Sequence["NoteEvent"],
+    *,
+    tol_s: float = RECALL_ONSET_TOL_S,
+) -> float:
+    """Pitch-class F1 between two note lists (issue #44).
+
+    Pitch class is ``midi % 12`` (register folded); matching is greedy
+    by expected onset with no double-counting (see :func:`_pair_f1`).
+    Raises ``ValueError`` on a negative/non-finite tolerance or on
+    notes with non-finite/negative starts or out-of-range MIDIs.
+    """
+    if isinstance(tol_s, bool) or not math.isfinite(tol_s) or tol_s < 0.0:
+        raise ValueError(f"tol_s must be finite and >= 0, got {tol_s!r}")
+    _check_note_list(expected, "expected")
+    _check_note_list(rendered, "rendered")
+    return _pair_f1(
+        [(note.start, note.midi % 12) for note in expected],
+        [(note.start, note.midi % 12) for note in rendered],
+        float(tol_s),
+    )
+
+
+def _expected_pairs(
+    schedule: "SegmentSchedule", source_notes: Sequence["NoteEvent"]
+) -> list[tuple[float, int]]:
+    """Loop-local expected ``(start_s, pc)`` pairs for the source line.
+
+    The source phrase is tiled identically at every unit start -- the
+    same placement rule R1 uses for ``schedule.melody``
+    (``schedule._repeat_per_unit``: identical phrase each unit, notes
+    starting at/after the loop end dropped; musso-cleanup: the six-line
+    rule is mirrored here rather than importing R1's private helper).
+    Expected pitch classes are shifted by ``schedule.transpose_st``
+    because planning already applied that transpose to the schedule
+    notes themselves, so an unshifted comparison would fail every
+    cleanly transposed collection schedule.
+    """
+    shift = schedule.transpose_st
+    if schedule.loop_repeats == 1:
+        return [(note.start, (note.midi + shift) % 12) for note in source_notes]
+    bpm = schedule.tempo.tempo_bpm
+    if bpm is None:
+        raise ValueError(
+            "schedule.tempo.tempo_bpm: required to tile source notes over "
+            "the loop when loop_repeats > 1"
+        )
+    unit_s = schedule.tempo.unit_bars * (4.0 * 60.0 / bpm)
+    loop_s = schedule.loop_repeats * unit_s
+    pairs: list[tuple[float, int]] = []
+    for unit_index in range(schedule.loop_repeats):
+        offset = unit_index * unit_s
+        for note in source_notes:
+            start = offset + note.start
+            if start >= loop_s:
+                continue
+            pairs.append((start, (note.midi + shift) % 12))
+    return pairs
+
+
+def recall_check(
+    schedule: "SegmentSchedule",
+    source_notes: Sequence["NoteEvent"],
+    rung: str,
+    *,
+    report: TextIO | None = None,
+) -> RecallResult:
+    """Per-track recall check (R2b, issue #44): rendered plan vs intention.
+
+    Call AFTER the track's loop has been rendered from ``schedule``
+    (e.g. ``render_track(schedule)``); this function itself renders
+    nothing, mutates nothing and never re-renders with different notes.
+    ``source_notes`` is the source segment's T2.3 line
+    (``ProcessedLine.notes``), ``rung`` the A6 grid rung. The schedule's
+    lead melody (``schedule.melody``, ``None`` counts as no notes) is
+    matched against the loop-local expected notes (source tiled per
+    unit, transpose-shifted; see :func:`_expected_pairs`) by
+    pitch-class F1 at onset ``+-RECALL_ONSET_TOL_S``.
+
+    Failure (F1 < ``RECALL_F1_MIN`` on present source notes) downgrades
+    the effective rung one step (L2->L1->L0, floored at L0) for LABELS
+    only -- ``result.filename_suffix`` / ``result.report_line`` -- and
+    prints the ``recall low: F1=...`` line to ``report`` when given
+    (the CLI passes its stderr stream). An empty source line means
+    nothing was intended: ``f1`` is ``None``, the check passes and no
+    line prints. Raises ``ValueError`` on an off-vocabulary rung, on
+    invalid source notes, or when tiling a multi-unit loop whose
+    schedule carries no ``tempo_bpm``.
+    """
+    if rung not in RUNGS:
+        raise ValueError(f"rung must be one of {RUNGS}, got {rung!r}")
+    _check_note_list(source_notes, "source_notes")
+    rendered_notes = schedule.melody or ()
+    if not source_notes:
+        return RecallResult(
+            f1=None,
+            passed=True,
+            original_rung=rung,
+            effective_rung=rung,
+            expected_notes=0,
+            rendered_notes=len(rendered_notes),
+        )
+    expected = _expected_pairs(schedule, source_notes)
+    f1 = _pair_f1(
+        expected,
+        [(note.start, note.midi % 12) for note in rendered_notes],
+        RECALL_ONSET_TOL_S,
+    )
+    passed = f1 >= RECALL_F1_MIN
+    result = RecallResult(
+        f1=f1,
+        passed=passed,
+        original_rung=rung,
+        effective_rung=rung if passed else _RECALL_DOWNGRADE[rung],
+        expected_notes=len(expected),
+        rendered_notes=len(rendered_notes),
+    )
+    if not passed and report is not None:
+        line = result.report_line
+        if line is not None:
+            print(line, file=report)
+    return result
 
 
 # --- A2b: vocal self-similarity term (issue #21) ---------------------------
