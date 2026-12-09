@@ -100,6 +100,23 @@ reset per track, S7 seam, constant (unramped) trims. The master PCM
 is pre-crush float32 (:func:`finalize` once, globally, by the caller;
 C3 levelling re-renders with filled trims pre-crush).
 
+C3 two-pass levelling (issue #49): :func:`level_master` pass-1 renders
+the C2 master pre-crush float, measures per-track integrated LUFS/true
+peak on the timeline slices, fills per-track ``trim_db`` (median-relative,
+clamped) and one constant ``common_db`` (true-peak anchored, clamped) in
+copied schedules, then pass-2 re-renders exactly that levelled plan — the
+returned master is ``render_master(levelled_plan)`` bit-for-bit, so every
+levelling gain is a schedule/render parameter applied pre-crush (C2 trim
+ramps included) and :func:`finalize` still runs once, globally, by the
+caller. No master limiter/tanh runs (issue #49); a true-peak safety
+attenuation, when needed, is folded into ``common_db`` itself and
+reported. Standalone loops in :func:`level_collection` are the R2 staging
+over the same levelled schedules (same trims/common, constant not ramped;
+their existing R2 tanh safety is the only waveshaper). The C3 boundary
+gate asserted here is <=3 LU over 3 s windows per issue #49; the DESIGN
+C-05 <=1.0 LU per-join step conflict stays flagged for V2/V6
+reconciliation (DESIGN appendix, C3 row) and is not resolved here.
+
 musso-cleanup derivations (DESIGN leaves these unpinned; each is named
 where it lives): pad bar duration and chord voicing (below), pad phases
 as a sequential fold over wow increments (split-exact by construction),
@@ -109,12 +126,18 @@ and the int16 full-scale mapping in ``finalize``.
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from statistics import median
 from typing import TextIO
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from musso.loudness import gain_reduction_db, measure_loudness, true_peak_dbfs
+from musso.loudness import (
+    gain_reduction_db,
+    integrated_lufs,
+    measure_loudness,
+    true_peak_dbfs,
+)
 from musso.plan import CollectionPlan, PlannedTrack
 from musso.schedule import Key, SegmentSchedule, Slot, grid_label
 from musso.synth.primitives import (
@@ -1249,6 +1272,368 @@ def render_collection(plan: CollectionPlan) -> RenderedCollection:
     return RenderedCollection(plan=plan, master=master, loops=render_collection_loops(plan))
 
 
+# --- C3 two-pass loudness levelling (issue #49) ------------------------------
+# Starter constants (synth-spec C3, DESIGN §12 + Appendix C3 rows; V2/V6
+# calibration owns tuning). The TP ceiling reuses the R2 anchor value.
+LEVEL_TRIM_MAX_DB = 4.0  # synth-spec C3: per-track trim clamp(median - I_i, +/-4 dB)
+LEVEL_COMMON_MAX_DB = 6.0  # synth-spec C3: common gain clamp(-1 - medianTP, +/-6 dB)
+LEVEL_ADJACENT_MAX_LU = 1.0  # synth-spec C3 gate: adjacent per-track integrated diffs
+LEVEL_RANGE_MAX_LU = 1.0  # synth-spec C3 gate (loosened per 08 H6): full-set range
+LEVEL_BOUNDARY_WINDOW_S = 3.0  # synth-spec C3: boundary-step windows are 3 s each side
+LEVEL_BOUNDARY_MAX_LU = 3.0  # synth-spec C3 gate: boundary step at every join (see the
+# C-05 <=1.0 LU per-join conflict flagged for V2/V6 in the module docstring)
+_LEVEL_TP_SAFETY_RETRIES = 2  # musso-cleanup: bounded pass-2 TP safety corrections
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+@dataclass(frozen=True)
+class TrackLevelling:
+    """One master track's levelling account (issue #49).
+
+    Integrated/true-peak figures are measured on the timeline slices of
+    the pass-1 / pass-2 pre-crush master renders (join morphs, dips and
+    trim ramps included, exactly as heard in the master). ``trim_db`` is
+    the final schedule trim in the levelled plan; the single ``common_db``
+    for every track lives on :class:`LevellingReport`.
+    """
+
+    input_index: int
+    integrated_before_lufs: float
+    true_peak_before_dbtp: float
+    trim_db: float
+    integrated_after_lufs: float
+    true_peak_after_dbtp: float
+
+
+@dataclass(frozen=True)
+class BoundaryStep:
+    """Loudness step at one master join (issue #49), wrap join included.
+
+    ``before_step_lu`` / ``after_step_lu`` are signed:
+    integrated LUFS over ``[join, join+3s)`` minus ``[join-3s, join)``
+    (cyclic at the wrap), pass-1 vs pass-2 audio. The C3 gate is
+    ``abs(step) <= LEVEL_BOUNDARY_MAX_LU``.
+    """
+
+    join_index: int
+    at_sample: int
+    before_step_lu: float
+    after_step_lu: float
+
+
+@dataclass(frozen=True)
+class LevellingReport:
+    """C3 levelling outcome (issue #49): figures + the three gates + TP.
+
+    ``common_presafety_db`` is the issue-formula common gain before the
+    true-peak safety attenuation; ``common_db`` is the final schedule
+    constant actually rendered (``common_presafety_db + tp_safety_gain_db``,
+    the safety term being <= 0 and folded into the schedule gain, never a
+    post-render gain). Gates are reported, never raised (as with seam
+    metrics); :attr:`passed` requires all of them.
+    """
+
+    tracks: tuple[TrackLevelling, ...]
+    common_db: float
+    common_presafety_db: float
+    tp_safety_gain_db: float
+    median_integrated_before_lufs: float
+    median_true_peak_before_dbtp: float
+    master_integrated_before_lufs: float
+    master_integrated_after_lufs: float
+    master_true_peak_before_dbtp: float
+    master_true_peak_after_dbtp: float
+    adjacent_before_lu: float
+    adjacent_after_lu: float
+    range_before_lu: float
+    range_after_lu: float
+    boundary_steps: tuple[BoundaryStep, ...]
+
+    @property
+    def adjacent_pass(self) -> bool:
+        """Adjacent per-track diffs <= ``LEVEL_ADJACENT_MAX_LU`` (C3 gate)."""
+        return self.adjacent_after_lu <= LEVEL_ADJACENT_MAX_LU
+
+    @property
+    def range_pass(self) -> bool:
+        """Full-set per-track range <= ``LEVEL_RANGE_MAX_LU`` (C3 gate)."""
+        return self.range_after_lu <= LEVEL_RANGE_MAX_LU
+
+    @property
+    def boundary_pass(self) -> bool:
+        """Every boundary step <= ``LEVEL_BOUNDARY_MAX_LU`` LU (C3 gate)."""
+        return all(abs(step.after_step_lu) <= LEVEL_BOUNDARY_MAX_LU for step in self.boundary_steps)
+
+    @property
+    def true_peak_pass(self) -> bool:
+        """Pass-2 master TP <= ``TRUE_PEAK_CEILING_DBTP`` (-1.0 dBTP)."""
+        return self.master_true_peak_after_dbtp <= TRUE_PEAK_CEILING_DBTP
+
+    @property
+    def passed(self) -> bool:
+        """True iff all three C3 gates and the TP ceiling pass."""
+        return self.adjacent_pass and self.range_pass and self.boundary_pass and self.true_peak_pass
+
+
+@dataclass(frozen=True)
+class LevelledMaster:
+    """C3 levelled master (issue #49): pass-2 render + levelled plan + report.
+
+    ``master.pcm`` is exactly ``render_master(plan).pcm`` (pre-crush
+    float32; caller finalizes once, globally) — every levelling gain
+    lives in ``plan`` schedule gains / timeline fields, applied pre-crush.
+    """
+
+    master: RenderedMaster
+    plan: CollectionPlan
+    report: LevellingReport
+
+
+@dataclass(frozen=True)
+class LevelledCollection:
+    """C3 levelled collection (issue #49): levelled plan + master + loops.
+
+    ``master``/``report`` are ``None`` when the plan is not master-ready
+    (<2 fitted tracks): loops are then the unlevelled R2 staging, exactly
+    as :func:`render_collection` delivers them. Standalone loops of a
+    levelled collection carry the same trim/common constants as the
+    master schedules (constant, unramped — the R2 path); tracks excluded
+    from the master (``fits: false`` outliers) receive the common
+    constant only, their trim unchanged (they have no master slice to
+    level against the set median).
+    """
+
+    plan: CollectionPlan
+    master: RenderedMaster | None
+    loops: tuple[RenderedTrack, ...]
+    report: LevellingReport | None
+
+
+def _slice_measurement(
+    pcm: NDArray[np.float32], entry: TrackTimeline, sr: int
+) -> tuple[float, float]:
+    """(integrated LUFS, true peak dBTP) of one master timeline slice."""
+    measured = measure_loudness(pcm[entry.start_sample : entry.end_sample], sr)
+    return float(measured.integrated_lufs), float(measured.true_peak_dbfs)
+
+
+def _adjacent_and_range(values: tuple[float, ...]) -> tuple[float, float]:
+    """(max adjacent abs diff, full range) of per-track integrated LUFS."""
+    adjacent = max(abs(values[i + 1] - values[i]) for i in range(len(values) - 1))
+    return float(adjacent), float(max(values) - min(values))
+
+
+def _boundary_step_pair(
+    before_pcm: NDArray[np.float32],
+    after_pcm: NDArray[np.float32],
+    timeline: tuple[TrackTimeline, ...],
+    sr: int,
+) -> tuple[BoundaryStep, ...]:
+    """Signed 3 s boundary steps at every join incl. wrap (issue #49).
+
+    musso-cleanup: windows are the literal 3 s either side of the join,
+    so every track must be at least ``LEVEL_BOUNDARY_WINDOW_S`` long —
+    a shorter track would put a second join inside the window and the
+    step would stop measuring the join it names.
+    """
+    window = _js_round_samples(LEVEL_BOUNDARY_WINDOW_S, sr)
+    steps: list[BoundaryStep] = []
+    for join_index, entry in enumerate(timeline):
+        if entry.length_samples < window:
+            raise ValueError(
+                f"plan.tracks[{entry.input_index}]: track is "
+                f"{entry.length_samples} samples < the {LEVEL_BOUNDARY_WINDOW_S} s "
+                "boundary-step window; the C3 boundary gate is undefined for it"
+            )
+        join_at = entry.end_sample
+        pair: list[float] = []
+        for pcm in (before_pcm, after_pcm):
+            if join_at >= pcm.size:  # wrap join: last track -> first
+                before_w = pcm[pcm.size - window :]
+                after_w = pcm[:window]
+            else:
+                before_w = pcm[join_at - window : join_at]
+                after_w = pcm[join_at : join_at + window]
+            pair.append(integrated_lufs(after_w, sr) - integrated_lufs(before_w, sr))
+        steps.append(
+            BoundaryStep(
+                join_index=join_index,
+                at_sample=int(join_at),
+                before_step_lu=float(pair[0]),
+                after_step_lu=float(pair[1]),
+            )
+        )
+    return tuple(steps)
+
+
+def _with_level_gains(
+    plan: CollectionPlan, master_trims: Mapping[int, float], common_db: float
+) -> CollectionPlan:
+    """Copy ``plan`` with C3 gains in the schedules (the only gain site)."""
+    tracks: list[PlannedTrack] = []
+    for track in plan.tracks:
+        gains = replace(
+            track.schedule.gains,
+            trim_db=master_trims.get(track.input_index, float(track.schedule.gains.trim_db)),
+            common_db=float(common_db),
+        )
+        tracks.append(replace(track, schedule=replace(track.schedule, gains=gains)))
+    return CollectionPlan(tuple(tracks))
+
+
+def level_master(plan: CollectionPlan) -> LevelledMaster:
+    """Two-pass loudness levelling of the master timeline (C3, issue #49).
+
+    Pass 1 renders :func:`render_master` on ``plan`` as given (pre-crush
+    float) and measures each timeline slice with the S8 meter. Per-track
+    trim (the issue formula, verbatim on the default-zero plans the
+    pipeline produces): ``clamp(median - I_i, +/-4 dB)`` — with a nonzero
+    baseline trim the correction is added to it and the final field
+    clamped (musso-cleanup). Common gain:
+    ``clamp(-1 - medianTP, +/-6 dB)`` anchored at
+    ``TRUE_PEAK_CEILING_DBTP``, where ``medianTP`` is the median of the
+    *trim-corrected* per-track true peaks (musso-cleanup: the issue does
+    not say pre/post trim; post-trim anchors the signal pass 2 actually
+    renders), relative to the median existing ``common_db``. Pass 2
+    re-renders the levelled plan; if the measured master true peak still
+    exceeds -1.0 dBTP (crest spread above the median anchor), a linear
+    safety attenuation (``excess + _POST_CRUSH_TP_MARGIN_DB``, the R2
+    crush margin) is folded into ``common_db`` — bounded by the +/-6 dB
+    clamp, at most ``_LEVEL_TP_SAFETY_RETRIES`` corrections — and pass 2
+    re-renders, so the returned master is always exactly
+    ``render_master(levelled_plan)``. No limiter and no tanh run on the
+    master (issue #49: "limiter: none if attenuated instead (report);
+    tanh safety GR only" — tanh safety remains the standalone R2 path);
+    if the +/-6 dB clamp cannot reach the ceiling the breach is reported
+    via ``report.true_peak_pass``, not hidden by a waveshaper.
+
+    Raises ``ValueError`` for a non-master-ready plan (via
+    ``render_master``), a silent master track (integrated -inf: nothing
+    to level), or a track shorter than the 3 s boundary window. Gate
+    failures after levelling (e.g. a trim clamped at +/-4 dB leaving a
+    residual) are reported on the :class:`LevellingReport`, not raised.
+    """
+    pass1 = render_master(plan)
+    sr = pass1.sr
+    before: list[tuple[float, float]] = []
+    for entry in pass1.timeline:
+        integrated, true_peak = _slice_measurement(pass1.pcm, entry, sr)
+        if not math.isfinite(integrated):
+            raise ValueError(
+                f"plan.tracks[{entry.input_index}]: master track is silent "
+                "(integrated -inf LUFS); cannot level it"
+            )
+        before.append((integrated, true_peak))
+    tracks = plan.master_tracks
+    existing_trims = [float(track.schedule.gains.trim_db) for track in tracks]
+    existing_commons = [float(track.schedule.gains.common_db) for track in tracks]
+    median_i = median([integrated for integrated, _tp in before])
+    final_trims: dict[int, float] = {}
+    post_trim_tps: list[float] = []
+    for track, existing_trim, (integrated, true_peak) in zip(
+        tracks, existing_trims, before, strict=True
+    ):
+        final_trim = _clamp(
+            existing_trim + (median_i - integrated), -LEVEL_TRIM_MAX_DB, LEVEL_TRIM_MAX_DB
+        )
+        final_trims[track.input_index] = float(final_trim)
+        post_trim_tps.append(true_peak + (final_trim - existing_trim))
+    common_formula_delta = _clamp(
+        TRUE_PEAK_CEILING_DBTP - median(post_trim_tps), -LEVEL_COMMON_MAX_DB, LEVEL_COMMON_MAX_DB
+    )
+    common_db = _clamp(
+        median(existing_commons) + common_formula_delta,
+        -LEVEL_COMMON_MAX_DB,
+        LEVEL_COMMON_MAX_DB,
+    )
+    common_presafety_db = common_db
+
+    # Pass 2 (plus bounded TP-safety corrections folded into common_db).
+    tp_safety_gain_db = 0.0
+    pass2 = render_master(_with_level_gains(plan, final_trims, common_db))
+    for _retry in range(_LEVEL_TP_SAFETY_RETRIES):
+        master_tp = measure_loudness(pass2.pcm, sr).true_peak_dbfs
+        if master_tp <= TRUE_PEAK_CEILING_DBTP:
+            break
+        excess_db = master_tp - TRUE_PEAK_CEILING_DBTP + _POST_CRUSH_TP_MARGIN_DB
+        cut_db = min(excess_db, common_db + LEVEL_COMMON_MAX_DB)
+        if cut_db <= 0.0:
+            break
+        common_db -= cut_db
+        tp_safety_gain_db -= cut_db
+        pass2 = render_master(_with_level_gains(plan, final_trims, common_db))
+
+    after: list[tuple[float, float]] = [
+        _slice_measurement(pass2.pcm, entry, sr) for entry in pass2.timeline
+    ]
+    master_before = measure_loudness(pass1.pcm, sr)
+    master_after = measure_loudness(pass2.pcm, sr)
+    adjacent_before, range_before = _adjacent_and_range(
+        tuple(integrated for integrated, _tp in before)
+    )
+    adjacent_after, range_after = _adjacent_and_range(
+        tuple(integrated for integrated, _tp in after)
+    )
+    report = LevellingReport(
+        tracks=tuple(
+            TrackLevelling(
+                input_index=track.input_index,
+                integrated_before_lufs=float(integrated_before),
+                true_peak_before_dbtp=float(tp_before),
+                trim_db=float(final_trims[track.input_index]),
+                integrated_after_lufs=float(integrated_after),
+                true_peak_after_dbtp=float(tp_after),
+            )
+            for track, (integrated_before, tp_before), (integrated_after, tp_after) in zip(
+                tracks, before, after, strict=True
+            )
+        ),
+        common_db=float(common_db),
+        common_presafety_db=float(common_presafety_db),
+        tp_safety_gain_db=float(tp_safety_gain_db),
+        median_integrated_before_lufs=float(median_i),
+        median_true_peak_before_dbtp=float(median([tp for _i, tp in before])),
+        master_integrated_before_lufs=float(master_before.integrated_lufs),
+        master_integrated_after_lufs=float(master_after.integrated_lufs),
+        master_true_peak_before_dbtp=float(master_before.true_peak_dbfs),
+        master_true_peak_after_dbtp=float(master_after.true_peak_dbfs),
+        adjacent_before_lu=adjacent_before,
+        adjacent_after_lu=adjacent_after,
+        range_before_lu=range_before,
+        range_after_lu=range_after,
+        boundary_steps=_boundary_step_pair(pass1.pcm, pass2.pcm, pass2.timeline, sr),
+    )
+    return LevelledMaster(
+        master=pass2, plan=_with_level_gains(plan, final_trims, common_db), report=report
+    )
+
+
+def level_collection(plan: CollectionPlan) -> LevelledCollection:
+    """Level a collection (C3, issue #49): levelled master + standalones.
+
+    Master-ready plans go through :func:`level_master`; standalone loops
+    are then the R2 staging over the levelled plan, so every fitted
+    track's loop carries the same trim/common constants as its master
+    schedule (constant, unramped) and outliers carry the common constant
+    (see :class:`LevelledCollection`). Non-master-ready plans return
+    unlevelled loops with ``master``/``report`` ``None``.
+    """
+    if not plan.master_ready:
+        return LevelledCollection(
+            plan=plan, master=None, loops=render_collection_loops(plan), report=None
+        )
+    levelled = level_master(plan)
+    return LevelledCollection(
+        plan=levelled.plan,
+        master=levelled.master,
+        loops=render_collection_loops(levelled.plan),
+        report=levelled.report,
+    )
+
+
 __all__ = [
     "FINALIZE_BITS",
     "GR_MAX_DB",
@@ -1257,6 +1642,12 @@ __all__ = [
     "JOIN_DIP_DB",
     "JOIN_LEAD_GATE_S",
     "JOIN_MORPH_S",
+    "LEVEL_ADJACENT_MAX_LU",
+    "LEVEL_BOUNDARY_MAX_LU",
+    "LEVEL_BOUNDARY_WINDOW_S",
+    "LEVEL_COMMON_MAX_DB",
+    "LEVEL_RANGE_MAX_LU",
+    "LEVEL_TRIM_MAX_DB",
     "SEAM_BAND_HI_HZ",
     "SEAM_BAND_LO_HZ",
     "SEAM_INTERNAL_PERCENTILE",
@@ -1267,13 +1658,20 @@ __all__ = [
     "SEAM_XF_S",
     "TARGET_I_LUFS",
     "TRUE_PEAK_CEILING_DBTP",
+    "BoundaryStep",
+    "LevelledCollection",
+    "LevelledMaster",
+    "LevellingReport",
     "RenderedCollection",
     "RenderedMaster",
     "RenderedTrack",
     "SeamMetrics",
+    "TrackLevelling",
     "TrackTimeline",
     "apply_seam",
     "finalize",
+    "level_collection",
+    "level_master",
     "render_collection",
     "render_collection_loops",
     "render_loop",

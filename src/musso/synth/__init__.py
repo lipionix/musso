@@ -1,11 +1,12 @@
-"""Synth package (S1-S7, R2, C2): primitives, voices, range render + seam + single-track render.
+"""Synth package (S1-S7, R2, C2, C3): primitives, voices, range render + seam + single-track render.
 
 Re-export shim: every public ``musso.synth`` name from the pre-package
 module stays importable here so existing imports in preview/tests keep
 working untouched until preview is deleted by R1-R4 (issue #35 plan note),
 plus the S5 voice API from :mod:`musso.synth.voices`, the S6 range
 render / S7 seam / R2 ``render_track`` / C2 collection timeline
-(``render_master``/``render_collection``, issue #48) from
+(``render_master``/``render_collection``, issue #48) / C3 levelling
+(``level_master``/``level_collection``, issue #49) from
 :mod:`musso.synth.render`.
 """
 
@@ -43,6 +44,12 @@ from musso.synth.render import (
     JOIN_DIP_DB,
     JOIN_LEAD_GATE_S,
     JOIN_MORPH_S,
+    LEVEL_ADJACENT_MAX_LU,
+    LEVEL_BOUNDARY_MAX_LU,
+    LEVEL_BOUNDARY_WINDOW_S,
+    LEVEL_COMMON_MAX_DB,
+    LEVEL_RANGE_MAX_LU,
+    LEVEL_TRIM_MAX_DB,
     SEAM_BAND_HI_HZ,
     SEAM_BAND_LO_HZ,
     SEAM_INTERNAL_PERCENTILE,
@@ -53,13 +60,20 @@ from musso.synth.render import (
     SEAM_XF_S,
     TARGET_I_LUFS,
     TRUE_PEAK_CEILING_DBTP,
+    BoundaryStep,
+    LevelledCollection,
+    LevelledMaster,
+    LevellingReport,
     RenderedCollection,
     RenderedMaster,
     RenderedTrack,
     SeamMetrics,
+    TrackLevelling,
     TrackTimeline,
     apply_seam,
     finalize,
+    level_collection,
+    level_master,
     render_collection,
     render_collection_loops,
     render_loop,
@@ -141,6 +155,12 @@ __all__ = [
     "JOIN_DIP_DB",
     "JOIN_LEAD_GATE_S",
     "JOIN_MORPH_S",
+    "LEVEL_ADJACENT_MAX_LU",
+    "LEVEL_BOUNDARY_MAX_LU",
+    "LEVEL_BOUNDARY_WINDOW_S",
+    "LEVEL_COMMON_MAX_DB",
+    "LEVEL_RANGE_MAX_LU",
+    "LEVEL_TRIM_MAX_DB",
     "LEAD_ATTACK_S",
     "LEAD_DARKNESS_DEFAULT",
     "LEAD_DARKNESS_MAX",
@@ -176,10 +196,15 @@ __all__ = [
     "SEAM_XF_S",
     "TARGET_I_LUFS",
     "TRUE_PEAK_CEILING_DBTP",
+    "BoundaryStep",
+    "LevelledCollection",
+    "LevelledMaster",
+    "LevellingReport",
     "RenderedCollection",
     "RenderedMaster",
     "RenderedTrack",
     "SeamMetrics",
+    "TrackLevelling",
     "TrackTimeline",
     "WOW_DEPTH_1",
     "WOW_DEPTH_2",
@@ -197,6 +222,8 @@ __all__ = [
     "hiss_seed",
     "integrated_phase",
     "js_round",
+    "level_collection",
+    "level_master",
     "lp_alpha",
     "midi_hz",
     "pulse",
