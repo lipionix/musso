@@ -44,6 +44,11 @@ grep the symbol, or read the section banners in large modules).
 - Public symbols: run_doctor
 - Tests: tests/test_doctor.py
 
+## musso.loudness (`src/musso/loudness.py`)
+
+- Public symbols: LoudnessMeasurement, gain_reduction_db, integrated_lufs, k_weighting_coefficients, measure_loudness, peak_dbfs, true_peak_dbfs
+- Tests: tests/test_loudness.py
+
 ## musso.model (`src/musso/model.py`)
 
 - Public symbols: ModelError, load_model_path, model_path, sha256_file, verify_model
