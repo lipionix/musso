@@ -194,3 +194,40 @@ def chord_pcm(
 def note_event(start: float, duration: float, midi: int, confidence: float = 0.9) -> NoteEvent:
     """``NoteEvent`` shorthand with the tests' usual 0.9 confidence."""
     return NoteEvent(start=start, duration=duration, midi=midi, confidence=confidence)
+
+
+def pitch_class_f1(
+    truth: Sequence[tuple[float, int]],
+    predicted: Sequence[tuple[float, int]],
+    tol_s: float = 0.05,
+) -> tuple[float, float, float]:
+    """Precision/recall/F1 for pitch-class note matching (mir_eval-style).
+
+    ``truth``/``predicted`` are ``(start_s, midi)`` pairs. Greedy by truth
+    onset (sorted); a prediction matches when its onset is within
+    ``tol_s`` and pitch class (``midi % 12``) is equal. Register folded.
+    Single canonical implementation (successor to tools/note_f1.py).
+    """
+    if not truth and not predicted:
+        return (1.0, 1.0, 1.0)
+    if not truth or not predicted:
+        return (0.0, 0.0, 0.0)
+    used = [False] * len(predicted)
+    matches = 0
+    for start_s, midi in sorted(truth):
+        best_index: int | None = None
+        best_dt = tol_s + 1e-9
+        for index, (pred_start, pred_midi) in enumerate(predicted):
+            if used[index] or pred_midi % 12 != midi % 12:
+                continue
+            dt = abs(pred_start - start_s)
+            if dt <= tol_s + 1e-9 and (best_index is None or dt < best_dt):
+                best_index = index
+                best_dt = dt
+        if best_index is not None:
+            used[best_index] = True
+            matches += 1
+    precision = matches / len(predicted)
+    recall = matches / len(truth)
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall > 0 else 0.0
+    return (precision, recall, f1)
