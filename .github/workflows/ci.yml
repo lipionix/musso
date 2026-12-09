@@ -18,7 +18,13 @@ jobs:
         with:
           enable-cache: true
       - run: uv python install
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: ffmpeg (preinstalled or apt)
+        run: |
+          if command -v ffmpeg >/dev/null 2>&1; then
+            echo "preinstalled: $(ffmpeg -version | head -1)"
+          else
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
