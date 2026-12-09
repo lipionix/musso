@@ -46,6 +46,21 @@ def _write_wav(path: Path, samples: np.ndarray, sample_rate: int) -> Path:
     return path
 
 
+def write_pcm_wav(
+    path: Path,
+    samples: Sequence[float] | np.ndarray,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> Path:
+    """Write a mono int16 WAV from a 1-D float PCM array; return ``path``.
+
+    Samples clip to [-1, 1] on write (via :func:`_write_wav`).
+    """
+    pcm = np.asarray(samples, dtype=np.float64)
+    if pcm.ndim != 1:
+        raise ValueError(f"samples must be 1-D mono, got shape {pcm.shape}")
+    return _write_wav(path, pcm, sample_rate)
+
+
 def write_tone_wav(
     path: Path,
     freq_hz: float = 440.0,
