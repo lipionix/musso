@@ -6,6 +6,9 @@ readme = "README.md"
 requires-python = ">=3.12,<3.15"
 dependencies = ["numpy", "scipy", "onnxruntime"]
 
+[project.optional-dependencies]
+analysis = ["librosa==1.0.1"]
+
 [project.scripts]
 musso = "musso.cli:main"
 

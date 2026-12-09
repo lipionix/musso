@@ -27,6 +27,14 @@ Maintenance (manual, per version — no release automation yet):
   dataclasses (`Segment`, `Key`, `Tempo`, `Slot`, `Gains`, `Overrides`,
   `Journal`/`TrackAdded`) with field-path validation and `derive_seed`
   (`splitmix64` with `NS=0x4D5553534F31`) in `schedule.py`.
+- Librosa A1b fallback (#83): optional `[analysis]` extra pins
+  `librosa==1.0.1`; `analysis_librosa` produces A1 chroma via
+  `chroma_stft` under the matched definition (magnitude + L2,
+  tuning 0.0) and scores parity vs hand-rolled A1. Synthetic fixtures
+  reach hist corr >=0.95 (0.974-0.986); real-track histogram Pearson
+  stays below it due to A1's bin-count bias (#83 evidence), so the
+  hand-rolled path remains the runtime default. Default install is
+  unchanged and imports without librosa.
 
 ## [0.3.0] - 2026-12-06
 
