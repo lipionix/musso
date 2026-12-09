@@ -493,12 +493,8 @@ def test_dual_source_gate_f1_on_generated_equivalents(
     assert _gate_count(f1s, 0.5) >= _required(len(f1s), 0.7), f"F1s={f1s}"
 
 
-@pytest.mark.model
 @pytest.mark.gate
-def test_tempo_and_bar_gates_via_production_a4(vocal_pcm: np.ndarray, rmvpe_path: Path) -> None:
-    # rmvpe_path unused: gate runs on the same generated fixture as the
-    # model tests, so it skips together with them when weights absent.
-    _ = rmvpe_path
+def test_tempo_and_bar_gates_via_production_a4(vocal_pcm: np.ndarray) -> None:
     estimate = estimate_tempo_from_pcm(vocal_pcm)
     bpm_err = abs(estimate.tempo_bpm - VOCAL_BPM) / VOCAL_BPM * 100.0
     gt_bar_s = 4 * 0.55
@@ -508,14 +504,12 @@ def test_tempo_and_bar_gates_via_production_a4(vocal_pcm: np.ndarray, rmvpe_path
     assert bar_err <= 2.0, f"bar err {bar_err:.2f}% > 2%"
 
 
-@pytest.mark.model
 @pytest.mark.gate
-def test_hook_gate_inapplicable_under_32s_policy(vocal_pcm: np.ndarray, rmvpe_path: Path) -> None:
+def test_hook_gate_inapplicable_under_32s_policy(vocal_pcm: np.ndarray) -> None:
     # Production A2 policy (DESIGN): files <32 s skip the hook search
     # and yield exactly one whole-file candidate, so a hook-IoU gate
     # against a sub-interval is inapplicable to short fixtures. The
     # verbatim gate is exercised on full P0.2 fixtures in the PR run.
-    _ = rmvpe_path
     candidate = chosen_segment(segment_candidates(analyze_coarse(vocal_pcm)))
     assert candidate is not None
     assert candidate.start_s == pytest.approx(0.0)
