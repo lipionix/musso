@@ -27,7 +27,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.cli (`src/musso/cli.py`)
 
 - Public symbols: main
-- Tests: tests/test_doctor.py, tests/test_r4_cli.py, tests/test_v0_preview.py
+- Tests: tests/test_cli_matrix.py, tests/test_doctor.py, tests/test_r4_cli.py, tests/test_v0_preview.py
 
 ## musso.constants (`src/musso/constants.py`)
 
@@ -62,7 +62,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.plan (`src/musso/plan.py`)
 
 - Public symbols: CollectionInput, CollectionPlan, PlannedTrack, camelot_position, circular_shift_st, expand_inputs, keydist, neighbour_targets, ordering_cost, plan_collection, root_histogram
-- Tests: tests/test_collection_loudness.py, tests/test_collection_outputs.py, tests/test_collection_render.py, tests/test_generic_tier.py, tests/test_outputs.py, tests/test_plan.py, tests/test_validate_seam.py
+- Tests: tests/test_cli_matrix.py, tests/test_collection_loudness.py, tests/test_collection_outputs.py, tests/test_collection_render.py, tests/test_generic_tier.py, tests/test_outputs.py, tests/test_plan.py, tests/test_validate_seam.py
 
 ## musso.preview (`src/musso/preview.py`)
 
@@ -81,7 +81,7 @@ grep the symbol, or read the section banners in large modules).
 
 ## musso.single (`src/musso/single.py`)
 
-- Public symbols: SingleTrackError, run_single_track
+- Public symbols: PreparedTrack, SingleTrackError, prepare_track, run_single_track
 - Tests: —
 
 ## musso.synth (`src/musso/synth/__init__.py`)

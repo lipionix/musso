@@ -98,10 +98,15 @@ def test_render_is_deterministic(tmp_path: Path) -> None:
     )
 
 
-def test_usage_errors_for_zero_or_two_inputs(tmp_path: Path) -> None:
+def test_usage_errors_for_zero_inputs_and_output_flag(tmp_path: Path) -> None:
+    # C5 (#51) supersedes the R4 exactly-one-input usage error: two
+    # plain inputs now dispatch (deduped here), but -o with >= 2
+    # INPUTS remains a usage error at parse time.
     source = _generated_song(tmp_path / "song.wav")
+    out = tmp_path / "out.wav"
     assert main([]) == 2
-    assert main([str(source), str(source)]) == 2
+    assert main([str(source), str(source), "-o", str(out)]) == 2
+    assert not out.exists()
 
 
 def test_existing_output_requires_force(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
