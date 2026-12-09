@@ -54,6 +54,11 @@ grep the symbol, or read the section banners in large modules).
 - Public symbols: ModelError, load_model_path, model_path, sha256_file, verify_model
 - Tests: tests/test_model_loader.py, tests/test_rmvpe.py, tests/test_segment_stats.py, tests/test_transcription.py
 
+## musso.plan (`src/musso/plan.py`)
+
+- Public symbols: CollectionInput, CollectionPlan, PlannedTrack, camelot_position, circular_shift_st, expand_inputs, keydist, neighbour_targets, ordering_cost, plan_collection, root_histogram
+- Tests: tests/test_plan.py
+
 ## musso.preview (`src/musso/preview.py`)
 
 - Public symbols: PreviewError, SegmentChoice, run_preview
@@ -62,12 +67,12 @@ grep the symbol, or read the section banners in large modules).
 ## musso.schedule (`src/musso/schedule.py`)
 
 - Public symbols: Gains, Journal, Key, Overrides, Segment, SegmentSchedule, Slot, Tempo, TrackAdded, derive_seed, plan_track, splitmix64
-- Tests: tests/test_range_render.py, tests/test_schedule.py, tests/test_schedule_iface.py, tests/test_seam.py, tests/test_sr_param.py, tests/test_voices.py
+- Tests: tests/test_plan.py, tests/test_range_render.py, tests/test_schedule.py, tests/test_schedule_iface.py, tests/test_seam.py, tests/test_sr_param.py, tests/test_voices.py
 
 ## musso.sidecar (`src/musso/sidecar.py`)
 
 - Public symbols: Segment, Sidecar, SidecarValidationError, Tonic, TonicCandidate, append_segment, load, load_for_hash, load_or_discard, save, sidecar_path, validate
-- Tests: tests/test_analysis_candidates.py, tests/test_analysis_coarse.py, tests/test_analysis_tonic.py, tests/test_confidence.py, tests/test_grid.py, tests/test_schedule.py, tests/test_segment_stats.py, tests/test_sidecar.py, tests/test_tempo.py, tests/test_tempo_refine.py
+- Tests: tests/test_analysis_candidates.py, tests/test_analysis_coarse.py, tests/test_analysis_tonic.py, tests/test_confidence.py, tests/test_grid.py, tests/test_plan.py, tests/test_schedule.py, tests/test_segment_stats.py, tests/test_sidecar.py, tests/test_tempo.py, tests/test_tempo_refine.py
 
 ## musso.synth (`src/musso/synth/__init__.py`)
 
@@ -92,4 +97,4 @@ grep the symbol, or read the section banners in large modules).
 ## musso.transcription (`src/musso/transcription.py`)
 
 - Public symbols: DualSourceSelection, DualSourceTranscription, NoteEvent, ProcessedLine, RmvpeContour, RmvpeTranscription, Transcription, contour_from_sidecar, contour_to_sidecar, dual_source_agreement, median_filter_rmvpe_f0, melody_confidence, notes_from_rmvpe_f0, postprocess, rmvpe_contour, rmvpe_f0_track, rmvpe_model_path, select_dual_source, transcribe, transcribe_dual_source, transcribe_rmvpe, transcription_cache_key, verify_rmvpe_model
-- Tests: tests/test_confidence.py, tests/test_golden_notes.py, tests/test_grid.py, tests/test_postprocess.py, tests/test_range_render.py, tests/test_rmvpe.py, tests/test_schedule.py, tests/test_schedule_iface.py, tests/test_seam.py, tests/test_segment_stats.py, tests/test_tempo_refine.py, tests/test_transcription.py, tests/test_vocal_ssm.py, tests/test_voices.py
+- Tests: tests/test_confidence.py, tests/test_golden_notes.py, tests/test_grid.py, tests/test_plan.py, tests/test_postprocess.py, tests/test_range_render.py, tests/test_rmvpe.py, tests/test_schedule.py, tests/test_schedule_iface.py, tests/test_seam.py, tests/test_segment_stats.py, tests/test_tempo_refine.py, tests/test_transcription.py, tests/test_vocal_ssm.py, tests/test_voices.py
