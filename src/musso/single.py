@@ -19,7 +19,9 @@ search is empty, the V0 preview's wiring). The loop-ready phrase is
 persisted in ``sidecar.chosen`` (the plain-dict extension point R1
 reserved) so a cache hit can re-plan without re-transcribing.
 Collection dispatch (multiple inputs, directories) is C5's (#51); this
-module handles exactly one track.
+module handles exactly one track. :func:`prepare_track` exposes the
+decode -> analysis -> plan stages for that reuse, and
+:func:`run_single_track` renders from a prepared track unchanged.
 """
 
 import json
@@ -28,6 +30,7 @@ import os
 import sys
 import wave
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO, cast
 
@@ -53,7 +56,7 @@ from musso.analysis import (
     store_segment_stats,
 )
 from musso.decode import DecodeError, DecodeResult, decode_once
-from musso.schedule import plan_track
+from musso.schedule import SegmentSchedule, plan_track
 from musso.sidecar import (
     Segment as SidecarSegment,
 )
@@ -81,7 +84,7 @@ from musso.transcription import (
     melody_confidence as melody_confidence_score,
 )
 
-__all__ = ["SingleTrackError", "run_single_track"]
+__all__ = ["PreparedTrack", "SingleTrackError", "prepare_track", "run_single_track"]
 
 FALLBACK_SEGMENT_S = 24.0  # >=32 s with an empty A2 search: first 24 s (V0 wiring)
 _PHRASE_KEY = "r4_phrase"
@@ -90,6 +93,64 @@ _PITCH_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 
 class SingleTrackError(Exception):
     """Refusal or pipeline failure the CLI reports without a traceback."""
+
+
+@dataclass(frozen=True)
+class PreparedTrack:
+    """One track through decode -> analysis -> single-track plan (C5 reuse).
+
+    ``schedule`` is the pre-collection ``plan_track`` output; ``phrase``
+    is the source line recall checks compare against. ``from_cache``
+    marks a sidecar cache hit (the rendered-artifact fast path may then
+    apply in :func:`run_single_track`).
+    """
+
+    input_path: Path
+    pcm_hash: str
+    duration_s: float
+    sidecar: Sidecar
+    record: SidecarSegment
+    phrase: ProcessedLine
+    schedule: SegmentSchedule
+    from_cache: bool = False
+
+
+def prepare_track(
+    input_path: str | Path,
+    *,
+    report: TextIO | None = None,
+    cache_dir: Path | None = None,
+) -> PreparedTrack:
+    """Decode once, reuse/build the sidecar analysis, plan one track.
+
+    Decode refusals propagate as :class:`musso.decode.DecodeError`
+    subtypes (the multi-input caller classifies skipped vs failed);
+    analysis/planning failures propagate unchanged. Nothing renders.
+    """
+    stream = sys.stderr if report is None else report
+
+    def say(line: str) -> None:
+        print(line, file=stream)
+
+    decoded = decode_once(input_path, cache_dir=cache_dir)
+    resolved_cache = cache_dir if cache_dir is not None else cache_mod.cache_dir()
+    cached = _load_cached(decoded, resolved_cache)
+    if cached is not None:
+        sidecar, record, phrase = cached
+        say(f"cache: sidecar hit ({decoded.pcm_hash[:16]}...), reusing analysis")
+    else:
+        say("cache: sidecar miss, computing analysis")
+        sidecar, record, phrase = _build_sidecar(decoded, resolved_cache, say)
+    return PreparedTrack(
+        input_path=Path(input_path),
+        pcm_hash=decoded.pcm_hash,
+        duration_s=decoded.duration_s,
+        sidecar=sidecar,
+        record=record,
+        phrase=phrase,
+        schedule=plan_track(sidecar, phrase),
+        from_cache=cached is not None,
+    )
 
 
 def _fmt_hms(seconds: float) -> str:
@@ -476,13 +537,16 @@ def run_single_track(
     force: bool = False,
     report: TextIO | None = None,
     cache_dir: Path | None = None,
+    prepared: PreparedTrack | None = None,
 ) -> Path:
     """Render one input file to its standalone loop; return the output path.
 
     ``output_path=None`` defaults to ``<stem>.musso<suffix>.wav`` in the
     current directory, the suffix from the effective (post-recall) rung.
     Raises :class:`SingleTrackError` on refusal; decode failures surface
-    with their decode message verbatim.
+    with their decode message verbatim. ``prepared`` (from
+    :func:`prepare_track`) skips the decode/analysis/plan stages; the
+    render/recall/report/write tail is identical either way.
     """
     stream = sys.stderr if report is None else report
 
@@ -493,24 +557,18 @@ def run_single_track(
     if explicit_target is not None and explicit_target.exists() and not force:
         raise SingleTrackError(f"output exists: {explicit_target} (use -f to overwrite)")
 
-    try:
-        decoded = decode_once(input_path, cache_dir=cache_dir)
-    except DecodeError as exc:
-        raise SingleTrackError(str(exc)) from exc
+    if prepared is None:
+        try:
+            prepared = prepare_track(input_path, report=stream, cache_dir=cache_dir)
+        except DecodeError as exc:
+            raise SingleTrackError(str(exc)) from exc
 
+    sidecar, record, phrase = prepared.sidecar, prepared.record, prepared.phrase
+    schedule = prepared.schedule
     resolved_cache = cache_dir if cache_dir is not None else cache_mod.cache_dir()
-    cached = _load_cached(decoded, resolved_cache)
-    if cached is not None:
-        sidecar, record, phrase = cached
-        say(f"cache: sidecar hit ({decoded.pcm_hash[:16]}...), reusing analysis")
-    else:
-        say("cache: sidecar miss, computing analysis")
-        sidecar, record, phrase = _build_sidecar(decoded, resolved_cache, say)
-
-    schedule = plan_track(sidecar, phrase)
     artifact = (
-        _load_artifact(resolved_cache, decoded.pcm_hash, sr=schedule.sr)
-        if cached is not None
+        _load_artifact(resolved_cache, prepared.pcm_hash, sr=schedule.sr)
+        if prepared.from_cache
         else None
     )
     rendered_pcm: np.ndarray
@@ -525,7 +583,7 @@ def run_single_track(
         rendered_pcm = rendered.pcm
         rendered_sr = rendered.sr
         try:
-            _store_artifact(resolved_cache, decoded.pcm_hash, rendered)
+            _store_artifact(resolved_cache, prepared.pcm_hash, rendered)
         except OSError as exc:
             say(f"warning: could not cache rendered artifact: {exc}")
     rung = schedule.rung if schedule.rung is not None else "L2"
@@ -541,7 +599,7 @@ def run_single_track(
     tonic = sidecar.tonic
     tonic_name = _PITCH_NAMES[tonic.tonic_pc] if tonic is not None else "?"
     tonic_mode = tonic.mode if tonic is not None else "?"
-    whole = decoded.duration_s < WHOLE_FILE_MAX_S
+    whole = prepared.duration_s < WHOLE_FILE_MAX_S
     say(
         f"segment: {_fmt_hms(record.start_s)}–{_fmt_hms(record.end_s)} "
         f"({record.start_s:.2f}-{record.end_s:.2f} s{', whole file' if whole else ''})"
