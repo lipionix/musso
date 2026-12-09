@@ -367,6 +367,8 @@ def fixture_contour(fixture_pcm: np.ndarray, rmvpe_path: Path) -> RmvpeContour:
     return contour
 
 
+@pytest.mark.model
+@pytest.mark.slow
 def test_rmvpe_chorus_ranks_top1_with_vocal_term(
     fixture_analysis: CoarseAnalysis, fixture_contour: RmvpeContour
 ) -> None:
@@ -388,6 +390,8 @@ def test_rmvpe_chorus_ranks_top1_with_vocal_term(
     assert [(item.vocal_repeats, item.vocal_term) for item in scored[1:]] == [(0, 0.0), (0, 0.0)]
 
 
+@pytest.mark.model
+@pytest.mark.slow
 def test_rmvpe_weight_zero_reproduces_base_ranking(
     fixture_analysis: CoarseAnalysis, fixture_contour: RmvpeContour
 ) -> None:
@@ -397,6 +401,8 @@ def test_rmvpe_weight_zero_reproduces_base_ranking(
     assert all(item.vocal_term == 0.0 for item in zero)
 
 
+@pytest.mark.model
+@pytest.mark.slow
 def test_from_pcm_end_to_end(
     fixture_pcm: np.ndarray,
     fixture_analysis: CoarseAnalysis,

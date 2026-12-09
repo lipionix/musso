@@ -28,6 +28,12 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = [
+    "slow: dominates suite wall time; safe to deselect locally",
+    "model: requires the vendored Basic Pitch model or RMVPE weights",
+    "gate: numeric acceptance gate; never skip in CI",
+]
 
 [tool.pyright]
 include = ["src", "tests"]

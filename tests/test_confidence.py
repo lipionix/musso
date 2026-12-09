@@ -46,6 +46,8 @@ def _transcription(
     )
 
 
+# TODO(R3 #45): replace this test-local contour->transcription derivation
+# with the production contour->notes path once R3 implements it.
 def _contour_transcription(
     rows: list[tuple[int, float, float]],
     notes: tuple[NoteEvent, ...] = (),

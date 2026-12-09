@@ -425,11 +425,13 @@ def instrumental_dual(instrumental_pcm: np.ndarray, rmvpe_path: Path) -> DualSou
     return result
 
 
+@pytest.mark.model
 def test_rmvpe_weights_verify_against_pin(rmvpe_path: Path) -> None:
     assert verify_rmvpe_model(rmvpe_path) == rmvpe_path
     assert rmvpe_path.stat().st_size == RMVPE_MODEL_SIZE_BYTES
 
 
+@pytest.mark.model
 def test_pure_tone_contour_and_note(rmvpe_path: Path) -> None:
     tone = (0.5 * np.sin(2 * np.pi * 220 * np.arange(SR) / SR)).astype(np.float32)
     contour = rmvpe_contour(tone, SR)
@@ -443,6 +445,7 @@ def test_pure_tone_contour_and_note(rmvpe_path: Path) -> None:
     assert [note.midi for note in result.notes] == [57]
 
 
+@pytest.mark.model
 def test_step_tone_splits_into_two_notes(rmvpe_path: Path) -> None:
     first = np.sin(2 * np.pi * 220 * np.arange(SR) / SR)
     second = np.sin(2 * np.pi * 330 * np.arange(SR) / SR)
@@ -452,6 +455,7 @@ def test_step_tone_splits_into_two_notes(rmvpe_path: Path) -> None:
     assert [note.midi for note in result.notes] == [57, 64]
 
 
+@pytest.mark.model
 def test_silence_and_noise_yield_no_notes(rmvpe_path: Path) -> None:
     silence = transcribe_rmvpe(np.zeros(SR, dtype=np.float32), SR)
     assert silence is not None
@@ -463,6 +467,8 @@ def test_silence_and_noise_yield_no_notes(rmvpe_path: Path) -> None:
     assert noisy.notes == ()
 
 
+@pytest.mark.model
+@pytest.mark.gate
 def test_vocal_like_fixture_recall_at_least_80_percent(
     vocal_rmvpe: RmvpeTranscription,
 ) -> None:
@@ -470,6 +476,8 @@ def test_vocal_like_fixture_recall_at_least_80_percent(
     assert recall >= 0.80, f"pitch-class recall {recall:.2f} < 0.80 (never threshold-tune)"
 
 
+@pytest.mark.model
+@pytest.mark.gate
 def test_dual_source_gate_f1_on_generated_equivalents(
     vocal_dual: DualSourceTranscription,
     instrumental_dual: DualSourceTranscription,
@@ -485,6 +493,8 @@ def test_dual_source_gate_f1_on_generated_equivalents(
     assert _gate_count(f1s, 0.5) >= _required(len(f1s), 0.7), f"F1s={f1s}"
 
 
+@pytest.mark.model
+@pytest.mark.gate
 def test_tempo_and_bar_gates_via_production_a4(vocal_pcm: np.ndarray, rmvpe_path: Path) -> None:
     # rmvpe_path unused: gate runs on the same generated fixture as the
     # model tests, so it skips together with them when weights absent.
@@ -498,6 +508,8 @@ def test_tempo_and_bar_gates_via_production_a4(vocal_pcm: np.ndarray, rmvpe_path
     assert bar_err <= 2.0, f"bar err {bar_err:.2f}% > 2%"
 
 
+@pytest.mark.model
+@pytest.mark.gate
 def test_hook_gate_inapplicable_under_32s_policy(vocal_pcm: np.ndarray, rmvpe_path: Path) -> None:
     # Production A2 policy (DESIGN): files <32 s skip the hook search
     # and yield exactly one whole-file candidate, so a hook-IoU gate
@@ -511,6 +523,7 @@ def test_hook_gate_inapplicable_under_32s_policy(vocal_pcm: np.ndarray, rmvpe_pa
     assert AUDIO_SAMPLE_RATE == SR
 
 
+@pytest.mark.model
 def test_vocal_dual_agreement_boosts_confidence(
     vocal_dual: DualSourceTranscription,
 ) -> None:
