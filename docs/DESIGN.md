@@ -568,7 +568,7 @@ relative gate; `L = −0.691 + 10·log10(mean of kept z_j)`.
 | Loop length | `n × unit` (unit 4 or 8 bars), total ≥32 s, closest to 64 s — frozen rule | #42; DESIGN C-22 | V6 |
 | Register centre | median MIDI of folded melody (A3 tonic register fallback) — frozen definition | #42; DESIGN C-03 | V6 |
 | Breath gap | last IOI gap of phrase reused at unit boundary — frozen rule | #42 | V6 |
-| Drift periods | derived from actual loop length, integer cycles: LP drift k cycles/loop, hiss 2k; k value — unpinned (owned by R1/S5 at implementation) | #42; DESIGN Synth Drift | V2/V6 |
+| Drift periods | derived from actual loop length, integer cycles: LP drift k cycles/loop, hiss 2k; k=1 pinned starter by R1 (#42, schedule.DRIFT_CYCLES_PER_LOOP) | #42; DESIGN Synth Drift | V2/V6 |
 | Deviation budget | — unpinned: DESIGN assigns a starter constant to P0.8 but no numeric value exists in any task — gap flagged for S5/R1 to pin | DESIGN Synth Drift | V2/V6 |
 | TARGET_I_LUFS | −18.0 LUFS integrated, pad+lead/bass bus EXCLUDING hiss — starter | #43 (P0.8 owns tuning) | V2/V6 |
 | Hiss relative level | fixed −30 dB re bus RMS (schedule hiss gain default) — starter | #43 | V2/V6 |
@@ -654,7 +654,7 @@ Calibration owner: V6 (published constants, not tuned).
 
 Unpinned gaps carried forward (named owner must pin before use): A6 grid
 thresholds (V2), lead-echo IOI cutoff (S5), hiss seed derivation (S2),
-drift k + deviation budget (R1/S5), R3 bell quota formula (R3), join
+deviation budget (R1/S5), R3 bell quota formula (R3), join
 morph duration choice (C2), density extreme caps beyond 14 notes/unit
 +C-01 ratio (V2). The C3 ≤3 LU boundary gate vs C-05 ≤1.0 LU per-join
 step conflict is flagged in the C3 row for V2/V6 reconciliation.
