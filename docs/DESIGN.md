@@ -357,7 +357,7 @@ classified. Owners use task IDs from GitHub issues.
 | C-27 | Tempo role | First-class render input: bar grid, slot boundaries, unit length | "Tempo diagnostic-only, never a flag" as render-passivity (03/05 #13, 07 §4 drop) — superseded (08 C1) | resolved |
 | C-28 | Speech handling | No speech gate; speech-like sources degrade via the 2-D grid, never refused for speechiness | Speech → L0 gate (03 ladder) — superseded (05 #4) | resolved |
 | C-29 | Sidecar location/schema | XDG cache by PCM hash, per-stage version keys, v0 = only consumed fields + decode peaks | Beside-source sidecars, single analyzer_version, ~20-field v1 (03/04) — superseded (05 #14, 07 §4) | schema owned F4/F4b |
-| C-30 | Sample rate | 22050 mono default until listening A/B; calibration diff must run at 22050 before any flip; 44100 = resample_poly upsample if a player needs it | "REPLACE 22050 with 44100" (07 §3) — superseded premature (08 M4) | A/B owned S9 |
+| C-30 | Sample rate | 22050 mono default until listening A/B; calibration diff must run at 22050 before any flip; 44100 = resample_poly upsample if a player needs it | "REPLACE 22050 with 44100" (07 §3) — superseded premature (08 M4) | S9 decision (#39): 22050 pinned; no resample_poly wrapper in v1 |
 | C-31 | Stereo chroma | Mono 22050 decode is the only analysis input; stereo-channel chroma amendment (05 #15) explicitly dropped, not silently (07 §2). Whole-track tonic posterior (the kept half of 05 #15) applies on the mono stream | Stereo chroma pre-mixdown (05 #15) — superseded by 06 mono decode, made explicit here | resolved |
 | C-32 | Hook candidate scoring | Distinct-repeat count + section structure; energy dominance and duration-slope penalties dropped; edge candidates kept and flagged (05 #3) | Energy-rank score + slope penalty + first/last-7% exclusion (03 §Pipeline step 2) — superseded (05 #3) | resolved; calibration V2 |
 | D-01 | FLAC master | Deferral: WAV until master >100 MB, then FLAC (ffmpeg present) is the trigger (08 M8, C4/#50) | — | trigger C4 |
@@ -510,7 +510,7 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | LFSR golden vectors (test) | clocked 7500 Hz @22050 seed 7331; 3800 Hz @22050 seed 3133+126 — test inputs | #31 | V6 |
 | Wow | `1 + 0.0045·sin(2π·0.25t) + 0.0018·sin(2π·1.125t)` (~±11 cents peak combined), 8 s period — frozen verbatim | DESIGN Synth; #33 | V6 |
 | Phase/LP test tolerances | integrated-phase closed-form atol 1e-7 cycles; LP step response vs analytic atol 1e-12 — test tolerances | #33, #32 | V6 |
-| Render SR default | 22050 default everywhere; 44100 must render mechanically (S4b parameterisation only — ship decision is S9) | #34; DESIGN C-30 | V6 |
+| Render SR default | 22050 default everywhere; 44100 must render mechanically (S4b parameterisation; ship decision S9 (#39): 22050) | #34, #39; DESIGN C-30 | V6 |
 
 ### S5: voices (frozen timbre recipes)
 
@@ -541,7 +541,7 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | ffmpeg cross-check | integrated ±0.2 LU / true-peak ±0.3 dB vs `ebur128=peak=true`; deviation >0.3 LU on fixtures reopens ffmpeg-as-meter Decision — starter tolerances | #38; DESIGN §12 | V2/V6 |
 | GR definition | tanh-ceiling gain reduction = (peak dBFS before waveshaper − after), reported per render — frozen definition | #38 | V6 |
 | GR ceilings | single-track tanh GR ≤1.5 dB (flagged); collection limiter GR ≤1 dB on ≥90% of segments, excess >2 dB → attenuate + flag — starter | DESIGN C-04; #43 | V2/V6 |
-| SR decision rule (S9) | ship SR flips from 22050 only if a numeric gate (alias ≤−40 dB, seam, wall-time median-of-3) FAILS at 22050 while passing at 44100; S11 calibration at 22050 first — frozen rule | #39; DESIGN C-30 | V6 |
+| SR decision rule (S9) | ship SR flips from 22050 only if a numeric gate (alias ≤−40 dB, seam, wall-time median-of-3) FAILS at 22050 while passing at 44100; S11 calibration at 22050 first — frozen rule; #39 outcome: no flip, 22050 pinned | #39; DESIGN C-30 | V6 |
 | Reverb spike (S10) | Freeverb-style 8 combs + 4 allpasses, bells/lead only; wet ≤15%, schedule default 0.0; IOI-gated (scaled down <0.9 s); cyclic pre-roll ≤−20 dB rel. direct onset — starter spike bounds, default OFF | #40; DESIGN Synth Reverb | V2/V6 |
 | Calibration diff (S11) | fixture render @22050 twice → byte-identical int16; self-golden sha256 frozen — frozen procedure | #41 | V6 |
 
