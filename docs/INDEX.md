@@ -32,7 +32,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.constants (`src/musso/constants.py`)
 
 - Public symbols: — (stub)
-- Tests: tests/test_range_render.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_schedule.py, tests/test_seam.py, tests/test_sr_ab.py, tests/test_sr_param.py, tests/test_voices.py
+- Tests: tests/test_collection_render.py, tests/test_range_render.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_schedule.py, tests/test_seam.py, tests/test_sr_ab.py, tests/test_sr_param.py, tests/test_voices.py
 
 ## musso.decode (`src/musso/decode.py`)
 
@@ -57,7 +57,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.plan (`src/musso/plan.py`)
 
 - Public symbols: CollectionInput, CollectionPlan, PlannedTrack, camelot_position, circular_shift_st, expand_inputs, keydist, neighbour_targets, ordering_cost, plan_collection, root_histogram
-- Tests: tests/test_generic_tier.py, tests/test_plan.py
+- Tests: tests/test_collection_render.py, tests/test_generic_tier.py, tests/test_plan.py
 
 ## musso.preview (`src/musso/preview.py`)
 
@@ -67,7 +67,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.schedule (`src/musso/schedule.py`)
 
 - Public symbols: Gains, Journal, Key, Overrides, Segment, SegmentSchedule, Slot, Tempo, TrackAdded, derive_seed, grid_filename_suffix, grid_label, plan_track, splitmix64
-- Tests: tests/test_calibration.py, tests/test_generic_tier.py, tests/test_plan.py, tests/test_range_render.py, tests/test_recall_check.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_schedule.py, tests/test_schedule_iface.py, tests/test_seam.py, tests/test_sr_ab.py, tests/test_sr_param.py, tests/test_voices.py
+- Tests: tests/test_calibration.py, tests/test_collection_render.py, tests/test_generic_tier.py, tests/test_plan.py, tests/test_range_render.py, tests/test_recall_check.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_schedule.py, tests/test_schedule_iface.py, tests/test_seam.py, tests/test_sr_ab.py, tests/test_sr_param.py, tests/test_voices.py
 
 ## musso.sidecar (`src/musso/sidecar.py`)
 
@@ -76,25 +76,25 @@ grep the symbol, or read the section banners in large modules).
 
 ## musso.synth (`src/musso/synth/__init__.py`)
 
-- Public symbols: BASS_HARM_GAIN, BASS_HARM_MULT, BASS_LP_HZ, BASS_TRI_GAIN, BELL_ECHO_DELAY_S, BELL_ECHO_GAIN, BELL_ECHO_MIN_IOI_S, BELL_LP_GAIN, BELL_LP_HZ, BELL_PULSE_DUTY, BELL_PULSE_GAIN, BELL_SPAN_S, BELL_TAU_S, BELL_TRI_GAIN, F64, FINALIZE_BITS, GR_MAX_DB, HISS_CLOCK_HZ, HISS_GAIN, HISS_LP_HZ, HISS_REL_RMS_DB, HOOK_SKETCH_LABEL, LEAD_ATTACK_S, LEAD_DARKNESS_DEFAULT, LEAD_DARKNESS_MAX, LEAD_DARKNESS_MIN, LEAD_DECAY_DUR_FRAC, LEAD_DECAY_TAU_MIN_S, LEAD_ECHO_GAIN, LEAD_ECHO_STEP_FACTOR, LEAD_ECHO_TAU_S, LEAD_LP_BASE_HZ, LEAD_LP_GAIN, LEAD_LP_PER_DUTY_HZ, LEAD_PULSE_DUTY, LEAD_PULSE_GAIN, LEAD_RELEASE_TAU_S, LEAD_SPAN_EXTRA_S, LEAD_TRI_GAIN, LP_BUSES, LfsrState, PAD_LP_GAIN, PAD_LP_HZ, PAD_MORPH_S, PAD_PHASE_WEIGHT_MIN, PAD_PULSE_DUTY, PAD_PULSE_GAIN, PAD_TRI_GAIN, RenderedTrack, SEAM_BAND_HI_HZ, SEAM_BAND_LO_HZ, SEAM_INTERNAL_PERCENTILE, SEAM_INTERNAL_WINDOW_S, SEAM_MAX_BAND_DBFS, SEAM_MAX_SECOND_DIFF_FS, SEAM_WRAP_HALF_S, SEAM_XF_S, SeamMetrics, SynthState, TARGET_I_LUFS, TRUE_PEAK_CEILING_DBTP, WOW_DEPTH_1, WOW_DEPTH_2, WOW_HZ_1, WOW_HZ_2, WOW_PERIOD_S, apply_lp, apply_seam, bitcrush, create_lfsr, exp_decay, finalize, hiss_seed, integrated_phase, js_round, lp_alpha, midi_hz, pulse, render_bass, render_bell, render_hiss, render_lead, render_loop, render_pad, render_range, render_track, seam_metrics, tri4, wow, wow_at_samples
-- Tests: tests/test_calibration.py, tests/test_generic_tier.py, tests/test_lfsr.py, tests/test_range_render.py, tests/test_recall_check.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_seam.py, tests/test_sr_ab.py, tests/test_sr_param.py, tests/test_synth_primitives.py, tests/test_synth_state.py, tests/test_voices.py, tests/test_wow_phase.py
+- Public symbols: BASS_HARM_GAIN, BASS_HARM_MULT, BASS_LP_HZ, BASS_TRI_GAIN, BELL_ECHO_DELAY_S, BELL_ECHO_GAIN, BELL_ECHO_MIN_IOI_S, BELL_LP_GAIN, BELL_LP_HZ, BELL_PULSE_DUTY, BELL_PULSE_GAIN, BELL_SPAN_S, BELL_TAU_S, BELL_TRI_GAIN, F64, FINALIZE_BITS, GR_MAX_DB, HISS_CLOCK_HZ, HISS_GAIN, HISS_LP_HZ, HISS_REL_RMS_DB, HOOK_SKETCH_LABEL, JOIN_DIP_DB, JOIN_LEAD_GATE_S, JOIN_MORPH_S, LEAD_ATTACK_S, LEAD_DARKNESS_DEFAULT, LEAD_DARKNESS_MAX, LEAD_DARKNESS_MIN, LEAD_DECAY_DUR_FRAC, LEAD_DECAY_TAU_MIN_S, LEAD_ECHO_GAIN, LEAD_ECHO_STEP_FACTOR, LEAD_ECHO_TAU_S, LEAD_LP_BASE_HZ, LEAD_LP_GAIN, LEAD_LP_PER_DUTY_HZ, LEAD_PULSE_DUTY, LEAD_PULSE_GAIN, LEAD_RELEASE_TAU_S, LEAD_SPAN_EXTRA_S, LEAD_TRI_GAIN, LP_BUSES, LfsrState, PAD_LP_GAIN, PAD_LP_HZ, PAD_MORPH_S, PAD_PHASE_WEIGHT_MIN, PAD_PULSE_DUTY, PAD_PULSE_GAIN, PAD_TRI_GAIN, RenderedCollection, RenderedMaster, RenderedTrack, SEAM_BAND_HI_HZ, SEAM_BAND_LO_HZ, SEAM_INTERNAL_PERCENTILE, SEAM_INTERNAL_WINDOW_S, SEAM_MAX_BAND_DBFS, SEAM_MAX_SECOND_DIFF_FS, SEAM_WRAP_HALF_S, SEAM_XF_S, SeamMetrics, SynthState, TARGET_I_LUFS, TRUE_PEAK_CEILING_DBTP, TrackTimeline, WOW_DEPTH_1, WOW_DEPTH_2, WOW_HZ_1, WOW_HZ_2, WOW_PERIOD_S, apply_lp, apply_seam, bitcrush, create_lfsr, exp_decay, finalize, hiss_seed, integrated_phase, js_round, lp_alpha, midi_hz, pulse, render_bass, render_bell, render_collection, render_collection_loops, render_hiss, render_lead, render_loop, render_master, render_pad, render_range, render_track, seam_metrics, tri4, wow, wow_at_samples
+- Tests: tests/test_calibration.py, tests/test_collection_render.py, tests/test_generic_tier.py, tests/test_lfsr.py, tests/test_range_render.py, tests/test_recall_check.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_seam.py, tests/test_sr_ab.py, tests/test_sr_param.py, tests/test_synth_primitives.py, tests/test_synth_state.py, tests/test_voices.py, tests/test_wow_phase.py
 
 ## musso.synth.primitives (`src/musso/synth/primitives.py`)
 
 - Public symbols: LfsrState, SynthState, apply_lp, bitcrush, create_lfsr, exp_decay, integrated_phase, js_round, lp_alpha, midi_hz, pulse, tri4, wow, wow_at_samples
-- Tests: tests/test_calibration.py, tests/test_generic_tier.py, tests/test_lfsr.py, tests/test_range_render.py, tests/test_seam.py, tests/test_sr_ab.py, tests/test_sr_param.py, tests/test_synth_primitives.py, tests/test_synth_state.py, tests/test_voices.py, tests/test_wow_phase.py
+- Tests: tests/test_calibration.py, tests/test_collection_render.py, tests/test_generic_tier.py, tests/test_lfsr.py, tests/test_range_render.py, tests/test_seam.py, tests/test_sr_ab.py, tests/test_sr_param.py, tests/test_synth_primitives.py, tests/test_synth_state.py, tests/test_voices.py, tests/test_wow_phase.py
 
 ## musso.synth.render (`src/musso/synth/render.py`)
 
-- Public symbols: RenderedTrack, SeamMetrics, apply_seam, finalize, render_loop, render_range, render_track, seam_metrics
-- Tests: tests/test_calibration.py, tests/test_generic_tier.py, tests/test_range_render.py, tests/test_recall_check.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_seam.py, tests/test_sr_ab.py
+- Public symbols: RenderedCollection, RenderedMaster, RenderedTrack, SeamMetrics, TrackTimeline, apply_seam, finalize, render_collection, render_collection_loops, render_loop, render_master, render_range, render_track, seam_metrics
+- Tests: tests/test_calibration.py, tests/test_collection_render.py, tests/test_generic_tier.py, tests/test_range_render.py, tests/test_recall_check.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_seam.py, tests/test_sr_ab.py
 
 ## musso.synth.voices (`src/musso/synth/voices.py`)
 
 - Public symbols: hiss_seed, render_bass, render_bell, render_hiss, render_lead, render_pad
-- Tests: tests/test_calibration.py, tests/test_generic_tier.py, tests/test_range_render.py, tests/test_seam.py, tests/test_sr_ab.py, tests/test_voices.py
+- Tests: tests/test_calibration.py, tests/test_collection_render.py, tests/test_generic_tier.py, tests/test_range_render.py, tests/test_seam.py, tests/test_sr_ab.py, tests/test_voices.py
 
 ## musso.transcription (`src/musso/transcription.py`)
 
 - Public symbols: DualSourceSelection, DualSourceTranscription, NoteEvent, ProcessedLine, RmvpeContour, RmvpeTranscription, Transcription, contour_from_sidecar, contour_to_sidecar, dual_source_agreement, median_filter_rmvpe_f0, melody_confidence, notes_from_rmvpe_f0, postprocess, rmvpe_contour, rmvpe_f0_track, rmvpe_model_path, select_dual_source, transcribe, transcribe_dual_source, transcribe_rmvpe, transcription_cache_key, verify_rmvpe_model
-- Tests: tests/test_calibration.py, tests/test_confidence.py, tests/test_generic_tier.py, tests/test_golden_notes.py, tests/test_grid.py, tests/test_plan.py, tests/test_postprocess.py, tests/test_range_render.py, tests/test_recall_check.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_rmvpe.py, tests/test_schedule.py, tests/test_schedule_iface.py, tests/test_seam.py, tests/test_segment_stats.py, tests/test_sr_ab.py, tests/test_tempo_refine.py, tests/test_transcription.py, tests/test_vocal_ssm.py, tests/test_voices.py
+- Tests: tests/test_calibration.py, tests/test_collection_render.py, tests/test_confidence.py, tests/test_generic_tier.py, tests/test_golden_notes.py, tests/test_grid.py, tests/test_plan.py, tests/test_postprocess.py, tests/test_range_render.py, tests/test_recall_check.py, tests/test_render_single.py, tests/test_reverb.py, tests/test_rmvpe.py, tests/test_schedule.py, tests/test_schedule_iface.py, tests/test_seam.py, tests/test_segment_stats.py, tests/test_sr_ab.py, tests/test_tempo_refine.py, tests/test_transcription.py, tests/test_vocal_ssm.py, tests/test_voices.py
