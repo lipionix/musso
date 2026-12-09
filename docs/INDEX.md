@@ -56,8 +56,8 @@ grep the symbol, or read the section banners in large modules).
 
 ## musso.synth (`src/musso/synth.py`)
 
-- Public symbols: LfsrState, bitcrush, create_lfsr, exp_decay, js_round, midi_hz, pulse, tri4
-- Tests: tests/test_lfsr.py, tests/test_synth_primitives.py
+- Public symbols: LfsrState, SynthState, apply_lp, bitcrush, create_lfsr, exp_decay, js_round, lp_alpha, midi_hz, pulse, tri4
+- Tests: tests/test_lfsr.py, tests/test_synth_primitives.py, tests/test_synth_state.py
 
 ## musso.transcription (`src/musso/transcription.py`)
 
