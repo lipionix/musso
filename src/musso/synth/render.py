@@ -75,7 +75,7 @@ _BUS_GAINS = ("pad", "lead", "bass", "hiss")  # schedule Gains bus fields (I1, #
 
 
 def _check_seconds(name: str, value: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ValueError(f"{name}: must be a finite number, got {value!r}")
     if value < 0.0:
         raise ValueError(f"{name}: must be >= 0, got {value!r}")
@@ -93,7 +93,7 @@ def _effective_gains(
             raise ValueError(f"gain_overrides.{key}: unknown bus, expected one of {_BUS_GAINS}")
         if (
             isinstance(value, bool)
-            or not isinstance(value, (int, float))
+            or not isinstance(value, (int, float))  # pyright: ignore[reportUnnecessaryIsInstance]
             or not math.isfinite(value)
             or value < 0.0
         ):
