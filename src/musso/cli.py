@@ -72,7 +72,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except PreviewError as exc:
         print(f"musso: error: {exc}", file=sys.stderr)
         return 1
-    except Exception as exc:  # noqa: BLE001 - CLI must never print a traceback
+    except Exception as exc:  # CLI must never print a traceback
         print(f"musso: error: {exc}", file=sys.stderr)
         return 1
 

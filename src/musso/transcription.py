@@ -760,7 +760,7 @@ def postprocess(
 # RMVPE dual-source promotion (T2.5, issue #27) — appended section.
 #
 # Own production rewrite of the P0.5 spike glue
-# (``tools/spikes/p05_rmvpe_spike.py``, #6, kept as spike history); no
+# (P0.5 spike, #6; spike file deleted after this promotion); no
 # spike code was copied. The recipe parameters replicate the RVC
 # reference RMVPE implementation (``infer/lib/rmvpe.py``:
 # MelSpectrogram + decode) as recorded in the spike header, rebuilt

@@ -30,7 +30,6 @@ wheels = [
 
 [[package]]
 name = "musso"
-version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "numpy" },

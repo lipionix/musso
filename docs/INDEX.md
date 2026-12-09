@@ -34,30 +34,15 @@ grep the symbol, or read the section banners in large modules).
 - Public symbols: run_doctor
 - Tests: tests/test_doctor.py
 
-## musso.loudness (`src/musso/loudness.py`)
-
-- Public symbols: — (stub)
-- Tests: —
-
 ## musso.model (`src/musso/model.py`)
 
 - Public symbols: ModelError, load_model_path, model_path, sha256_file, verify_model
 - Tests: tests/test_model_loader.py, tests/test_rmvpe.py, tests/test_segment_stats.py, tests/test_transcription.py
 
-## musso.plan (`src/musso/plan.py`)
-
-- Public symbols: — (stub)
-- Tests: —
-
 ## musso.preview (`src/musso/preview.py`)
 
 - Public symbols: PreviewError, SegmentChoice, run_preview
 - Tests: tests/test_v0_preview.py
-
-## musso.report (`src/musso/report.py`)
-
-- Public symbols: — (stub)
-- Tests: —
 
 ## musso.schedule (`src/musso/schedule.py`)
 

@@ -8,7 +8,7 @@ Acceptance scope, stated precisely:
   via the production path on short generated equivalents (this module
   runs RMVPE inference on short fixtures only):
   - pitch-class F1: dual-source notes vs generated notes, onset
-    +-50 ms pitch-class matcher (same definition as tools/note_f1.py),
+    +-50 ms pitch-class matcher (helpers.pitch_class_f1),
     on a vocal-like fixture (RMVPE line) and an instrumental fixture
     (Basic Pitch line);
   - BPM/bar: production A4 ``estimate_tempo_from_pcm`` on the vocal
@@ -29,7 +29,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import NoteSpec, note_event, rich_melody_pcm
+from helpers import NoteSpec, note_event, pitch_class_f1, rich_melody_pcm
 
 from musso.analysis import (
     analyze_coarse,
@@ -131,39 +131,22 @@ def _formant_vocal_pcm(
     return pcm.astype(np.float32)
 
 
-def _match_count(generated: list[NoteSpec], notes: tuple[NoteEvent, ...]) -> int:
-    """Greedy best-onset pitch-class matches (onset +-50 ms), as in tools/note_f1.py."""
-    used: set[int] = set()
-    hits = 0
-    for start_s, _end_s, midi in generated:
-        best: int | None = None
-        best_dt = 0.050 + 1e-9
-        for index, note in enumerate(notes):
-            if index in used or note.midi % 12 != midi % 12:
-                continue
-            dt = abs(note.start - start_s)
-            if dt <= 0.050 + 1e-9 and (best is None or dt < best_dt):
-                best = index
-                best_dt = dt
-        if best is not None:
-            used.add(best)
-            hits += 1
-    return hits
+def _as_pairs(
+    generated: list[NoteSpec], notes: tuple[NoteEvent, ...]
+) -> tuple[list[tuple[float, int]], list[tuple[float, int]]]:
+    truth = [(s, m) for s, _e, m in generated]
+    predicted = [(note.start, note.midi) for note in notes]
+    return truth, predicted
 
 
 def _pitch_class_recall(generated: list[NoteSpec], notes: tuple[NoteEvent, ...]) -> float:
-    return _match_count(generated, notes) / len(generated)
+    truth, predicted = _as_pairs(generated, notes)
+    return pitch_class_f1(truth, predicted)[1]
 
 
 def _pitch_class_f1(generated: list[NoteSpec], notes: tuple[NoteEvent, ...]) -> float:
-    if not generated and not notes:
-        return 1.0
-    if not generated or not notes:
-        return 0.0
-    hits = _match_count(generated, notes)
-    precision = hits / len(notes)
-    recall = hits / len(generated)
-    return 2 * precision * recall / (precision + recall) if precision + recall > 0 else 0.0
+    truth, predicted = _as_pairs(generated, notes)
+    return pitch_class_f1(truth, predicted)[2]
 
 
 def _gate_count(values: list[float], threshold: float) -> int:
