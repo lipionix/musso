@@ -10,6 +10,11 @@ Work is tracked as GitHub issues; issue #1 holds the development plan, protocol,
 - Lint: `uv run ruff check .` / format check: `uv run ruff format --check .`
 - Types: `uv run pyright`
 - All four must pass before a PR (CI runs the same).
+- Local iteration: run the targeted test file only
+  (`uv run pytest tests/<file>.py`); run all four once before opening the PR.
+  Pyright on a subset of files misses dependent callers — always the full run.
+- Retry budget: 3 honest attempts at a failing Verify, then block with the
+  last outputs pasted on the issue. Do not loop forever, do not block first try.
 
 ## Layout
 - `src/musso/`: package. `tests/`: pytest. Spec: `docs/DESIGN.md`.
@@ -19,6 +24,8 @@ Work is tracked as GitHub issues; issue #1 holds the development plan, protocol,
 - Implement only the issue's Scope. Out-of-scope work belongs to other issues.
 - Check every Acceptance item and paste evidence in the PR. Blocked? Comment evidence on the issue, stop.
 - Pick an issue labelled `agent-ready` whose `Depends` issues are all closed.
+  The label means *ready now*: apply it only when every Depends issue is
+  closed, remove it when a new Depends issue is filed.
 
 ## Guardrails
 - Never commit audio (`*.wav`, `*.flac`, `*.mp3`) or model weights, except the pinned model path in `.gitignore`.
@@ -41,9 +48,11 @@ Work is tracked as GitHub issues; issue #1 holds the development plan, protocol,
 - Do not add commit hooks or commitlint unless explicitly asked.
 - Commit and push only when explicitly asked. Being assigned an issue counts as asking: commit and push its branch and open a PR.
 
-### Stacked PRs
-- Prefer one integration branch over deep stacks.
-- GitHub auto-closes a PR whose base branch is deleted, and it cannot be retargeted while closed. Never use `--delete-branch` (or delete the branch) on a PR that is another open PR's base.
-- Merging a base PR: retarget each child (`gh pr edit <child> --base main`), merge `main` into the child branch, merge the child, only then delete the old base.
-- Auto-closed anyway: recreate the base at its old SHA (`git push origin <sha>:refs/heads/<base>`), reopen the PR, retarget it, then delete the base again.
+### PR target: main, always
+- Every PR targets `main` from creation — no stacked PRs, no integration
+  branches. (The Phase-2 stack auto-closed PRs #82/#84–87 when base branches
+  merged and forced duplicate PRs; PR-to-main avoids that cycle.)
+- After merge, delete the head branch (repo auto-delete is on).
+- GitHub auto-closes a PR whose base branch is deleted and it cannot be
+  retargeted while closed — with PR-to-main there is no base branch to lose.
 
