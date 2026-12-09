@@ -28,7 +28,11 @@ jobs:
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run python tools/gen_index.py
-      - run: git diff --exit-code docs/INDEX.md
+      - name: INDEX freshness (regen is a no-op)
+        run: |
+          before=$(sha256sum docs/INDEX.md)
+          uv run python tools/gen_index.py
+          after=$(sha256sum docs/INDEX.md)
+          test "$before" = "$after"
       - run: uv run pyright
       - run: uv run pytest
