@@ -1,6 +1,8 @@
 """Retro synth voices and range render. Synth stage (issue #1, 05-synth)."""
 
-from dataclasses import dataclass
+import copy
+import math
+from dataclasses import dataclass, field
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -98,3 +100,79 @@ def create_lfsr(mode: int, seed: int) -> LfsrState:
     if mode not in (15, 7):
         raise ValueError(f"lfsr mode must be 15 or 7, got {mode!r}")
     return LfsrState(reg=(seed & 0x7FFF) or 1, acc=0.0, out=1.0, tap=1 if mode == 15 else 6)
+
+
+# Frozen bus LP cutoffs (DESIGN Synth); lead fc is per-note (#35 recipe).
+PAD_LP_HZ = 780.0
+BELL_LP_HZ = 1800.0
+HISS_LP_HZ = 2400.0
+LP_BUSES: tuple[str, ...] = ("pad", "bell", "hiss", "lead")
+
+
+def lp_alpha(fc: float, sr: float) -> float:
+    """1-pole LP coefficient ``a = 1 - exp(-2π·fc/sr)`` (DESIGN Synth)."""
+    return 1.0 - math.exp(-2.0 * math.pi * fc / sr)
+
+
+def apply_lp(x: ArrayLike, fc: float, sr: float, zi: F64) -> tuple[F64, F64]:
+    """One 1-pole LP block via ``scipy.signal.lfilter(zi=)``; returns ``(y, zi_out)``.
+
+    Filter ``b=[a]``, ``a_den=[1, -(1-a)]``, so ``y[n] = a·x[n] + (1-a)·y[n-1]``
+    and ``zi`` (length 1) carries that state across blocks.
+    """
+    from scipy.signal import lfilter  # pyright: ignore[reportMissingTypeStubs, reportUnknownVariableType]  # lazy
+
+    alpha = lp_alpha(fc, sr)
+    y, zi_out = lfilter(  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+        [alpha], [1.0, -(1.0 - alpha)], np.asarray(x, dtype=np.float64), zi=zi
+    )
+    return np.asarray(y, dtype=np.float64), np.asarray(zi_out, dtype=np.float64)
+
+
+def _zero_lp_zi() -> dict[str, F64]:
+    return {bus: np.zeros(1, dtype=np.float64) for bus in LP_BUSES}
+
+
+@dataclass
+class SynthState:
+    """Threaded render state (DESIGN §11; issue #32): wow clock, hiss LFSR,
+    per-bus LP ``zi``, pad phases, bell index and drift phase.
+
+    Plain mutable dataclass. ``seed`` is retained so :meth:`reset` re-seeds
+    the hiss LFSR (mode 15) identically; the schedule-seed derivation is
+    owned by the hiss voice (#35). ``fc``/``sr`` are per-call parameters of
+    :meth:`lp` — no sample rate is assumed here (#34 threads it through).
+    """
+
+    seed: int
+    t_samples: int = 0
+    lfsr_state: LfsrState = field(init=False)
+    lp_zi: dict[str, F64] = field(default_factory=_zero_lp_zi)
+    pad_phases: dict[int, float] = field(default_factory=dict[int, float])
+    bell_index: int = 0
+    drift_phase: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.lfsr_state = create_lfsr(15, self.seed)
+
+    def reset(self) -> None:
+        """Restore initial state in place (standalone loops reset per track)."""
+        self.t_samples = 0
+        self.lfsr_state = create_lfsr(15, self.seed)
+        self.lp_zi = _zero_lp_zi()
+        self.pad_phases = {}
+        self.bell_index = 0
+        self.drift_phase = 0.0
+
+    def clone(self) -> "SynthState":
+        """Deep copy for preview-vs-render isolation: advancing the clone
+        never touches the original (including LP arrays and pad phases)."""
+        return copy.deepcopy(self)
+
+    def lp(self, bus: str, x: ArrayLike, fc: float, sr: float) -> F64:
+        """Run one LP block on ``bus``, carrying its ``zi`` in this state."""
+        if bus not in self.lp_zi:
+            raise ValueError(f"unknown lp bus {bus!r}, expected one of {LP_BUSES}")
+        y, zi = apply_lp(x, fc, sr, self.lp_zi[bus])
+        self.lp_zi[bus] = zi
+        return y
