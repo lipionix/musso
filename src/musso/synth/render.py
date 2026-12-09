@@ -60,6 +60,43 @@ renders schedule-local spans without loop wrapping — wrapping is the
 S7 seam blend (``render_loop``/``apply_seam``, #37) over the loop
 length carried by the schedule (#42).
 
+C2 collection timeline (issue #48): ``render_master`` range-renders
+each fitted track's schedule in sequence with ONE threaded
+``SynthState`` (wow/LFSR/LP/pad phases continuous across joins),
+seeded from the anchor (first master) track's schedule seed
+(musso-cleanup: DESIGN pins "seeded from the schedule seed" for the
+one continuous hiss stream; a collection has many seeds, so the
+anchor's pins the master stream). Joins fall at track (loop)
+boundaries: the outgoing track's effective schedule gains an appended
+slot carrying the next track's first chord (segment span scaled to
+keep the bar duration), so the ordinary 1 s pad morph (synth-spec
+Pad) runs into the incoming chord and pad phases carry across the
+boundary through the threaded state. Mode/key-distance joins (target
+keys differ: mode change or tonic move) additionally dip the pad by
+6 dB at the morph midpoint (pad isolated as full-minus-rest; the mix
+is linear in bus gains and gain overrides do not affect state
+evolution, so both renders share one state trajectory). Lead
+(melody) notes with onsets <2 s before a join are dropped from the
+effective master schedule (schedule-level gating; bells have no I1
+note field yet (#36/#45), so bell gating is vacuous until R3 adds
+one). Schedule ``trim_db + common_db`` gains are applied pre-crush
+per track, ramping linearly in dB across the 1 s morph window into
+the next track's gain (musso-cleanup: DESIGN pins "gain ramps"
+without window/shape; C3 fills the trim values, C2 hardcodes no
+no-trim semantics). The master wrap is treated as a join (last ->
+first) for morph/gate/dip/ramp, and the loop point itself gets the
+S7 method at master scale exactly as ``render_loop`` does per
+track: the render is extended by xf by continuing the last track's
+effective schedule past its loop end under the threaded state (its
+appended wrap slot carries the first chord's pad into the tail;
+gated lead is silent there), ``apply_seam`` blends/truncates.
+``render_collection_loops`` renders
+every planned track (INCLUDING ``fits: false`` outliers, which the
+master excludes) through the R2 staging (``render_track``): state
+reset per track, S7 seam, constant (unramped) trims. The master PCM
+is pre-crush float32 (:func:`finalize` once, globally, by the caller;
+C3 levelling re-renders with filled trims pre-crush).
+
 musso-cleanup derivations (DESIGN leaves these unpinned; each is named
 where it lives): pad bar duration and chord voicing (below), pad phases
 as a sequential fold over wow increments (split-exact by construction),
@@ -68,14 +105,15 @@ and the int16 full-scale mapping in ``finalize``.
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TextIO
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from musso.loudness import gain_reduction_db, measure_loudness, true_peak_dbfs
-from musso.schedule import SegmentSchedule, Slot
+from musso.plan import CollectionPlan, PlannedTrack
+from musso.schedule import Key, SegmentSchedule, Slot
 from musso.synth.primitives import (
     PAD_LP_HZ,
     SynthState,
@@ -98,6 +136,7 @@ from musso.synth.voices import (
     render_hiss,
     render_lead,
 )
+from musso.transcription import NoteEvent
 
 F64 = NDArray[np.float64]
 
@@ -849,11 +888,335 @@ def render_track(
     return result
 
 
+# --- C2 collection timeline (issue #48) ------------------------------------
+# Join treatment constants (synth-spec Join, DESIGN §11 + Appendix C1-C6
+# row "Join treatment (C2)"/"Chord-morph duration at joins": 1 s starter,
+# C2 owns the morph-duration choice — pinned here, V2/V6 calibration owns
+# tuning). All starter values.
+JOIN_MORPH_S = (
+    PAD_MORPH_S  # synth-spec Join: 1 s chord morph at joins (= synth-spec Pad morph width)
+)
+JOIN_DIP_DB = -6.0  # synth-spec Join: -6 dB pad dip at morph midpoint, mode/key-distance joins
+JOIN_LEAD_GATE_S = 2.0  # synth-spec Join: lead/bells gated >= 2 s before a join
+
+
+def _join_distant(prev: PlannedTrack, nxt: PlannedTrack) -> bool:
+    """True iff the join is a mode/key-distance join (issue #48).
+
+    The C1 walk guarantees consecutive target keys are same/relative/
+    ±fifth, so any target-key difference here is a mode change and/or a
+    tonic move; identical target keys are same-key joins.
+    """
+    return prev.target_key != nxt.target_key
+
+
+def _join_dip_envelope(n_samples: int, sr: int) -> F64:
+    """Pad dip gain envelope over the last ``JOIN_MORPH_S`` samples.
+
+    musso-cleanup shape (DESIGN pins -6 dB at the midpoint, not the
+    curve): raised-cosine ``JOIN_DIP_DB * sin^2(pi * progress)`` in dB —
+    exactly -6 dB at the morph midpoint, 0 dB with zero slope at both
+    morph ends, 1.0 (unity) before the morph window.
+    """
+    envelope = np.ones(n_samples, dtype=np.float64)
+    morph_n = min(_js_round_samples(JOIN_MORPH_S, sr), n_samples)
+    if morph_n <= 0:
+        return envelope
+    progress = (np.arange(morph_n, dtype=np.float64) + 0.5) / morph_n
+    dip_db = JOIN_DIP_DB * np.square(np.sin(np.pi * progress))  # musso-cleanup: sin^2 dip shape
+    envelope[n_samples - morph_n :] = np.power(10.0, dip_db / 20.0)
+    return envelope
+
+
+def _gated_schedule(
+    schedule: SegmentSchedule,
+) -> tuple[SegmentSchedule, tuple[float, ...], int]:
+    """Drop lead onsets < ``JOIN_LEAD_GATE_S`` before the loop end (#48).
+
+    Returns ``(effective_schedule, kept_onsets_s, dropped_count)`` with
+    onsets schedule-local. An onset exactly ``JOIN_LEAD_GATE_S`` before
+    the end is kept (not < 2 s before). Bells have no I1 note field yet
+    (#36), so only the lead (melody) bus is gated here; R3 (#45) bell
+    notes must pass through the same filter when they exist.
+    """
+    loop_s = schedule.loop_length_samples / schedule.sr
+    cutoff = loop_s - JOIN_LEAD_GATE_S
+    kept: list[NoteEvent] = []
+    onsets: list[float] = []
+    dropped = 0
+    for note in schedule.melody or ():
+        if note.start <= cutoff + 1e-9:  # musso-cleanup: boundary-inclusive gate (see docstring)
+            kept.append(note)
+            onsets.append(float(note.start))
+        else:
+            dropped += 1
+    if dropped == 0:
+        return schedule, tuple(onsets), 0
+    effective = replace(schedule, melody=tuple(kept) if kept else None)
+    return effective, tuple(onsets), dropped
+
+
+def _with_join_slot(schedule: SegmentSchedule, next_schedule: SegmentSchedule) -> SegmentSchedule:
+    """Append the next track's first slot so the pad morphs into its chord.
+
+    The segment span grows by the appended slot's bars proportionately,
+    keeping ``_bar_seconds`` (segment span / total slot bars) unchanged,
+    so every existing slot keeps its sample timing and the outgoing
+    track's last slot morphs (ordinary synth-spec Pad morph) into the
+    incoming chord over its final ``PAD_MORPH_S``. Only the first slot
+    (lowest ``start_bar``) of ``next_schedule`` is borrowed.
+    """
+    total_bars = max(slot.start_bar + slot.dur_bars for slot in schedule.slots)
+    first = min(next_schedule.slots, key=lambda slot: slot.start_bar)
+    appended = Slot(total_bars, first.dur_bars, first.root_pc, first.quality, first.extensions)
+    segment_s = schedule.segment.end_s - schedule.segment.start_s
+    new_end_s = schedule.segment.start_s + segment_s * (total_bars + first.dur_bars) / total_bars
+    return replace(
+        schedule,
+        segment=replace(schedule.segment, end_s=new_end_s),
+        slots=(*schedule.slots, appended),
+    )
+
+
+def _render_master_segment(
+    schedule: SegmentSchedule, state: SynthState, *, dip: bool
+) -> tuple[F64, SynthState]:
+    """One master track segment (pre-crush float64) + threaded state out.
+
+    With ``dip``, the pad component (full mix minus pad-muted rest,
+    both rendered from the same input state; gain overrides scale
+    post-LP outputs only, so state evolution is gain-independent and
+    both renders share one trajectory) is dipped by
+    :func:`_join_dip_envelope` over the join morph window.
+    """
+    loop_len = schedule.loop_length_samples
+    t1 = loop_len / schedule.sr
+    full, state_out = render_range(schedule, state, 0.0, t1)
+    full64 = full.astype(np.float64)
+    if full64.size != loop_len:
+        raise ValueError(
+            f"pcm: track render has {full64.size} samples, expected loop length {loop_len}"
+        )
+    if not dip:
+        return full64, state_out
+    rest, _rest_state = render_range(schedule, state, 0.0, t1, gain_overrides={"pad": 0.0})
+    rest64 = rest.astype(np.float64)
+    pad = full64 - rest64
+    return rest64 + pad * _join_dip_envelope(full64.size, schedule.sr), state_out
+
+
+@dataclass(frozen=True)
+class TrackTimeline:
+    """One master track's place in the timeline (issue #48 accounting).
+
+    ``lead_onsets_s`` are the kept lead onsets of the effective
+    (gated) master schedule, schedule-local seconds; every one is
+    >= ``JOIN_LEAD_GATE_S`` before the track end (the wrap join
+    included). ``join_seam`` scores the outgoing internal join with
+    the one S7 metric (``None`` on the last track, whose outgoing
+    seam is the master wrap seam). ``dip_applied`` marks a
+    mode/key-distance outgoing join (wrap included for the last).
+    """
+
+    input_index: int
+    key: Key
+    start_sample: int
+    length_samples: int
+    lead_onsets_s: tuple[float, ...]
+    lead_notes_dropped: int
+    trim_db: float
+    common_db: float
+    dip_applied: bool
+    join_seam: SeamMetrics | None
+
+    @property
+    def end_sample(self) -> int:
+        """Exclusive end sample in the master timeline."""
+        return self.start_sample + self.length_samples
+
+
+@dataclass(frozen=True)
+class RenderedMaster:
+    """C2 master timeline render (issue #48): pre-crush float + accounting.
+
+    ``pcm`` is the seam-blended master (float32, FS = 1.0 pre-crush;
+    :func:`finalize` once, globally, by the caller — C3 re-renders
+    this float render with filled trims). ``wrap_seam`` scores the
+    master loop point with the one S7 metric.
+    """
+
+    pcm: NDArray[np.float32]
+    sr: int
+    timeline: tuple[TrackTimeline, ...]
+    wrap_seam: SeamMetrics
+    label: str = HOOK_SKETCH_LABEL
+
+    @property
+    def length_samples(self) -> int:
+        """Exact master length in samples (``len(pcm)`` = sum of track loops)."""
+        return int(self.pcm.size)
+
+
+def render_master(plan: CollectionPlan) -> RenderedMaster:
+    """Render the collection master timeline (C2, issue #48).
+
+    Range-renders each fitted track (``plan.master_tracks``, play
+    order) in sequence under one threaded state (anchor-seeded) with
+    join morph/dip, lead gating, pre-crush trim ramps and the S7
+    master wrap (see the module docstring). Duration is exactly the
+    sum of the fitted tracks' ``loop_length_samples``.
+
+    Raises ``ValueError`` when the plan is not master-ready (<2 fitted
+    tracks), when master tracks disagree on ``sr``, or via the S6/S7
+    path (missing ``tempo_bpm``, non-finite audio, a master too short
+    to score). Seam metrics are reported (``wrap_seam`` /
+    per-track ``join_seam``), never raised on failure.
+    """
+    tracks = plan.master_tracks
+    if len(tracks) < 2:
+        raise ValueError(f"plan.master_ready: master needs >= 2 fitted tracks, got {len(tracks)}")
+    sr = tracks[0].schedule.sr
+    for track in tracks:
+        if track.schedule.sr != sr:
+            raise ValueError(
+                f"plan.tracks[{track.input_index}].schedule.sr: {track.schedule.sr} "
+                f"!= master sr {sr}; collection tracks must share a sample rate"
+            )
+    seed = tracks[0].schedule.seed
+    if seed is None:
+        raise ValueError("schedule.seed: required for render_master (anchor track)")
+    state = SynthState(seed=hiss_seed(seed), sr=sr)
+
+    # Effective schedules: lead-gated, then join-slot appended toward the
+    # next master track (the wrap joins the last track back to the first).
+    effective: list[SegmentSchedule] = []
+    gate_facts: list[tuple[tuple[float, ...], int]] = []
+    for idx, track in enumerate(tracks):
+        nxt = tracks[idx + 1] if idx + 1 < len(tracks) else tracks[0]
+        gated, onsets, dropped = _gated_schedule(track.schedule)
+        gate_facts.append((onsets, dropped))
+        effective.append(_with_join_slot(gated, nxt.schedule))
+
+    segments: list[F64] = []
+    for idx, track in enumerate(tracks):
+        nxt = tracks[idx + 1] if idx + 1 < len(tracks) else tracks[0]
+        segment, state = _render_master_segment(
+            effective[idx], state, dip=_join_distant(track, nxt)
+        )
+        segments.append(segment)
+    raw = np.concatenate(segments) if segments else np.zeros(0, dtype=np.float64)
+
+    # Pre-crush trim gains: constant per track, linear-in-dB ramp across
+    # each join morph window into the next track's gain (wrap included).
+    gains_db = [
+        float(track.schedule.gains.trim_db + track.schedule.gains.common_db) for track in tracks
+    ]
+    envelope_db = np.zeros(raw.size, dtype=np.float64)
+    pos = 0
+    for idx, track in enumerate(tracks):
+        length = track.schedule.loop_length_samples
+        envelope_db[pos : pos + length] = gains_db[idx]
+        morph_n = min(_js_round_samples(JOIN_MORPH_S, sr), length)
+        if morph_n > 0:
+            nxt_db = gains_db[idx + 1] if idx + 1 < len(tracks) else gains_db[0]
+            progress = (np.arange(morph_n, dtype=np.float64) + 0.5) / morph_n
+            envelope_db[pos + length - morph_n : pos + length] = (
+                gains_db[idx] + (nxt_db - gains_db[idx]) * progress
+            )  # musso-cleanup: linear-in-dB ramp over the morph window
+        pos += length
+    gained = raw * np.power(10.0, envelope_db / 20.0)
+
+    # S7 master wrap (render_loop semantics): extend by xf by continuing
+    # the last track's effective schedule past its loop end under the
+    # threaded state, blend, truncate. The extension is rendered at the
+    # last track's trim-ramp endpoint gain (gains_db[0]: the ramp over
+    # the wrap morph already landed on the first track's gain).
+    xf = _js_round_samples(SEAM_XF_S, sr)
+    last_len = tracks[-1].schedule.loop_length_samples
+    extension, _state_out = render_range(effective[-1], state, last_len / sr, (last_len + xf) / sr)
+    if extension.size != xf:
+        raise ValueError(f"pcm: wrap extension has {extension.size} samples, expected {xf}")
+    extended = np.concatenate((gained, extension.astype(np.float64) * _lin(gains_db[0])))
+    pcm = apply_seam(extended, int(gained.size), xf)
+
+    timeline: list[TrackTimeline] = []
+    pos = 0
+    for idx, track in enumerate(tracks):
+        length = track.schedule.loop_length_samples
+        nxt = tracks[idx + 1] if idx + 1 < len(tracks) else tracks[0]
+        join_seam: SeamMetrics | None = None
+        if idx + 1 < len(tracks):
+            join_at = pos + length
+            rotated = np.concatenate((pcm[join_at:], pcm[:join_at]))
+            join_seam = seam_metrics(rotated, sr)
+        onsets, dropped = gate_facts[idx]
+        timeline.append(
+            TrackTimeline(
+                input_index=track.input_index,
+                key=track.target_key,
+                start_sample=pos,
+                length_samples=length,
+                lead_onsets_s=onsets,
+                lead_notes_dropped=dropped,
+                trim_db=float(track.schedule.gains.trim_db),
+                common_db=float(track.schedule.gains.common_db),
+                dip_applied=_join_distant(track, nxt),
+                join_seam=join_seam,
+            )
+        )
+        pos += length
+    return RenderedMaster(
+        pcm=pcm,
+        sr=sr,
+        timeline=tuple(timeline),
+        wrap_seam=seam_metrics(pcm, sr),
+    )
+
+
+def render_collection_loops(plan: CollectionPlan) -> tuple[RenderedTrack, ...]:
+    """Standalone loops for ALL planned tracks (C2, issue #48), plan order.
+
+    Includes ``fits: false`` outliers (master excludes them; loops
+    include them). Each loop is the R2 staging (``render_track``):
+    state reset per track, S7 seam, constant ``trim_db + common_db``.
+    """
+    return tuple(render_track(track.schedule) for track in plan.tracks)
+
+
+@dataclass(frozen=True)
+class RenderedCollection:
+    """C2 collection render (issue #48): master (if ready) + all loops.
+
+    ``master`` is ``None`` when <2 tracks fit (``plan.master_ready``
+    false; loops are still delivered, DESIGN §10). ``loops`` aligns
+    with ``plan.tracks`` (play order, outliers included).
+    """
+
+    plan: CollectionPlan
+    master: RenderedMaster | None
+    loops: tuple[RenderedTrack, ...]
+
+
+def render_collection(plan: CollectionPlan) -> RenderedCollection:
+    """Render master timeline + standalone loops for a collection (#48).
+
+    The master is rendered only when ``plan.master_ready`` (>=2 fitted
+    tracks); standalone loops (R2 staging) are rendered for every
+    planned track regardless. See :func:`render_master` and
+    :func:`render_collection_loops`.
+    """
+    master = render_master(plan) if plan.master_ready else None
+    return RenderedCollection(plan=plan, master=master, loops=render_collection_loops(plan))
+
+
 __all__ = [
     "FINALIZE_BITS",
     "GR_MAX_DB",
     "HISS_REL_RMS_DB",
     "HOOK_SKETCH_LABEL",
+    "JOIN_DIP_DB",
+    "JOIN_LEAD_GATE_S",
+    "JOIN_MORPH_S",
     "SEAM_BAND_HI_HZ",
     "SEAM_BAND_LO_HZ",
     "SEAM_INTERNAL_PERCENTILE",
@@ -864,11 +1227,17 @@ __all__ = [
     "SEAM_XF_S",
     "TARGET_I_LUFS",
     "TRUE_PEAK_CEILING_DBTP",
+    "RenderedCollection",
+    "RenderedMaster",
     "RenderedTrack",
     "SeamMetrics",
+    "TrackTimeline",
     "apply_seam",
     "finalize",
+    "render_collection",
+    "render_collection_loops",
     "render_loop",
+    "render_master",
     "render_range",
     "render_track",
     "seam_metrics",

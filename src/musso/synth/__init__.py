@@ -1,10 +1,12 @@
-"""Synth package (S1-S7, R2): primitives, voices, range render + seam + single-track render.
+"""Synth package (S1-S7, R2, C2): primitives, voices, range render + seam + single-track render.
 
 Re-export shim: every public ``musso.synth`` name from the pre-package
 module stays importable here so existing imports in preview/tests keep
 working untouched until preview is deleted by R1-R4 (issue #35 plan note),
 plus the S5 voice API from :mod:`musso.synth.voices`, the S6 range
-render / S7 seam / R2 ``render_track`` from :mod:`musso.synth.render`.
+render / S7 seam / R2 ``render_track`` / C2 collection timeline
+(``render_master``/``render_collection``, issue #48) from
+:mod:`musso.synth.render`.
 """
 
 from musso.synth.primitives import (
@@ -38,6 +40,9 @@ from musso.synth.render import (
     GR_MAX_DB,
     HISS_REL_RMS_DB,
     HOOK_SKETCH_LABEL,
+    JOIN_DIP_DB,
+    JOIN_LEAD_GATE_S,
+    JOIN_MORPH_S,
     SEAM_BAND_HI_HZ,
     SEAM_BAND_LO_HZ,
     SEAM_INTERNAL_PERCENTILE,
@@ -48,11 +53,17 @@ from musso.synth.render import (
     SEAM_XF_S,
     TARGET_I_LUFS,
     TRUE_PEAK_CEILING_DBTP,
+    RenderedCollection,
+    RenderedMaster,
     RenderedTrack,
     SeamMetrics,
+    TrackTimeline,
     apply_seam,
     finalize,
+    render_collection,
+    render_collection_loops,
     render_loop,
+    render_master,
     render_range,
     render_track,
     seam_metrics,
@@ -127,6 +138,9 @@ __all__ = [
     "HOOK_SKETCH_LABEL",
     "HISS_GAIN",
     "HISS_LP_HZ",
+    "JOIN_DIP_DB",
+    "JOIN_LEAD_GATE_S",
+    "JOIN_MORPH_S",
     "LEAD_ATTACK_S",
     "LEAD_DARKNESS_DEFAULT",
     "LEAD_DARKNESS_MAX",
@@ -162,8 +176,11 @@ __all__ = [
     "SEAM_XF_S",
     "TARGET_I_LUFS",
     "TRUE_PEAK_CEILING_DBTP",
+    "RenderedCollection",
+    "RenderedMaster",
     "RenderedTrack",
     "SeamMetrics",
+    "TrackTimeline",
     "WOW_DEPTH_1",
     "WOW_DEPTH_2",
     "WOW_HZ_1",
@@ -185,9 +202,12 @@ __all__ = [
     "pulse",
     "render_bass",
     "render_bell",
+    "render_collection",
+    "render_collection_loops",
     "render_hiss",
     "render_lead",
     "render_loop",
+    "render_master",
     "render_pad",
     "render_range",
     "render_track",
