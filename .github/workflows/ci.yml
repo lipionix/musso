@@ -12,19 +12,19 @@ jobs:
   check:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    container:
+      # python 3.14 + uv + ffmpeg + git preinstalled (owner-chosen published
+      # image, digest-pinned; contents verified locally). Replaces the apt
+      # ffmpeg install, which hung once and failed to locate the package
+      # once against the ubuntu-26.04 runner mirrors.
+      image: xiaoql/uv-ffmpeg-image:python3.14-trixie@sha256:bc74f8c234f45964b744eb4c23db79227d4dfd396ec0db5bc55bc1b0da30d9f6
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
       - run: uv python install
-      - name: ffmpeg (preinstalled or apt)
-        run: |
-          if command -v ffmpeg >/dev/null 2>&1; then
-            echo "preinstalled: $(ffmpeg -version | head -1)"
-          else
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
+      - run: ffmpeg -version | head -1
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
