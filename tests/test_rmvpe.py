@@ -25,13 +25,11 @@ weights are absent; they never pass silently over a missing model.
 """
 
 import math
-import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import NoteSpec, rich_melody_pcm
+from helpers import NoteSpec, note_event, rich_melody_pcm
 
 from musso.analysis import (
     analyze_coarse,
@@ -176,10 +174,6 @@ def _required(n: int, fraction: float) -> int:
     return math.ceil(fraction * n)
 
 
-def _note(start: float, duration: float, midi: int, confidence: float = 0.9) -> NoteEvent:
-    return NoteEvent(start=start, duration=duration, midi=midi, confidence=confidence)
-
-
 # --- pure glue: constants, median filter, segmentation ----------------
 
 
@@ -272,16 +266,21 @@ def test_notes_from_rmvpe_f0_validation() -> None:
 
 
 def test_dual_source_agreement_metric() -> None:
-    bp = (_note(0.0, 0.4, 60), _note(0.5, 0.4, 62))
+    bp = (note_event(0.0, 0.4, 60), note_event(0.5, 0.4, 62))
     assert dual_source_agreement(bp, bp) == pytest.approx(1.0)
     # Pitch-class match folds register: 72 matches 60.
-    assert dual_source_agreement(bp[:1], (_note(0.0, 0.4, 72),)) == pytest.approx(1.0)
+    assert dual_source_agreement(bp[:1], (note_event(0.0, 0.4, 72),)) == pytest.approx(1.0)
     # 60 ms off exceeds the +-50 ms tolerance; widening it matches.
-    late = (_note(0.06, 0.4, 60),)
+    late = (note_event(0.06, 0.4, 60),)
     assert dual_source_agreement(bp[:1], late) == 0.0
     assert dual_source_agreement(bp[:1], late, tolerance_s=0.1) == pytest.approx(1.0)
     # Denominator is max(len(bp), len(rmvpe)).
-    many = (_note(0.0, 0.4, 60), _note(1.0, 0.4, 62), _note(2.0, 0.4, 64), _note(3.0, 0.4, 65))
+    many = (
+        note_event(0.0, 0.4, 60),
+        note_event(1.0, 0.4, 62),
+        note_event(2.0, 0.4, 64),
+        note_event(3.0, 0.4, 65),
+    )
     assert dual_source_agreement(bp[:1], many) == pytest.approx(0.25)
     assert dual_source_agreement((), ()) == 1.0
     assert dual_source_agreement(bp, ()) == 0.0
@@ -290,8 +289,8 @@ def test_dual_source_agreement_metric() -> None:
 
 
 def test_select_dual_source_prefers_line_by_vocal_led() -> None:
-    bp = (_note(0.0, 0.4, 60, 0.8),)
-    rm = (_note(0.0, 0.4, 64, 0.7),)
+    bp = (note_event(0.0, 0.4, 60, 0.8),)
+    rm = (note_event(0.0, 0.4, 64, 0.7),)
     vocal = select_dual_source(bp, rm, 0.25, vocal_led=True)
     assert vocal.notes == rm
     assert vocal.source == "rmvpe"
@@ -303,19 +302,19 @@ def test_select_dual_source_prefers_line_by_vocal_led() -> None:
 
 
 def test_select_dual_source_confidence_boost() -> None:
-    line = (_note(0.0, 1.0, 60, 0.5), _note(1.0, 1.0, 62, 0.5))
+    line = (note_event(0.0, 1.0, 60, 0.5), note_event(1.0, 1.0, 62, 0.5))
     plain = select_dual_source(line, (), 0.0, vocal_led=False)
     assert plain.confidence == pytest.approx(0.5)
     boosted = select_dual_source(line, (), 1.0, vocal_led=False)
     assert boosted.confidence == pytest.approx(0.75)  # base + 0.5*1*(1-base)
     weighted = select_dual_source(
-        (_note(0.0, 3.0, 60, 1.0), _note(3.0, 1.0, 62, 0.0)), (), 0.0, vocal_led=False
+        (note_event(0.0, 3.0, 60, 1.0), note_event(3.0, 1.0, 62, 0.0)), (), 0.0, vocal_led=False
     )
     assert weighted.confidence == pytest.approx(0.75)  # duration-weighted base
 
 
 def test_select_dual_source_fallback_and_empty() -> None:
-    bp = (_note(0.0, 0.4, 60),)
+    bp = (note_event(0.0, 0.4, 60),)
     fallback = select_dual_source(bp, (), vocal_led=True)
     assert fallback.notes == bp
     assert fallback.source == BASIC_PITCH_SOURCE_TYPE
@@ -392,31 +391,7 @@ def test_rmvpe_programming_errors_raise() -> None:
         rmvpe_contour(tone, 16000)
 
 
-def test_onnxruntime_and_scipy_imports_are_lazy() -> None:
-    code = (
-        "import sys; import musso.transcription; "
-        "assert 'onnxruntime' not in sys.modules, 'onnxruntime imported eagerly'; "
-        "assert 'scipy' not in sys.modules, 'scipy imported eagerly'; print('lazy-ok')"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "lazy-ok" in proc.stdout
-
-
 # --- model-backed tests (skip loudly when weights are absent) ---------
-
-
-@pytest.fixture(scope="module")
-def rmvpe_path() -> Path:
-    path = rmvpe_model_path()
-    if not path.is_file():
-        pytest.skip(
-            f"RMVPE weights absent at {path} (361 MB XDG-cache fetch; "
-            "see THIRD_PARTY.md) — skipping RMVPE model tests"
-        )
-    return path
 
 
 @pytest.fixture(scope="module")
@@ -450,11 +425,13 @@ def instrumental_dual(instrumental_pcm: np.ndarray, rmvpe_path: Path) -> DualSou
     return result
 
 
+@pytest.mark.model
 def test_rmvpe_weights_verify_against_pin(rmvpe_path: Path) -> None:
     assert verify_rmvpe_model(rmvpe_path) == rmvpe_path
     assert rmvpe_path.stat().st_size == RMVPE_MODEL_SIZE_BYTES
 
 
+@pytest.mark.model
 def test_pure_tone_contour_and_note(rmvpe_path: Path) -> None:
     tone = (0.5 * np.sin(2 * np.pi * 220 * np.arange(SR) / SR)).astype(np.float32)
     contour = rmvpe_contour(tone, SR)
@@ -468,6 +445,7 @@ def test_pure_tone_contour_and_note(rmvpe_path: Path) -> None:
     assert [note.midi for note in result.notes] == [57]
 
 
+@pytest.mark.model
 def test_step_tone_splits_into_two_notes(rmvpe_path: Path) -> None:
     first = np.sin(2 * np.pi * 220 * np.arange(SR) / SR)
     second = np.sin(2 * np.pi * 330 * np.arange(SR) / SR)
@@ -477,6 +455,7 @@ def test_step_tone_splits_into_two_notes(rmvpe_path: Path) -> None:
     assert [note.midi for note in result.notes] == [57, 64]
 
 
+@pytest.mark.model
 def test_silence_and_noise_yield_no_notes(rmvpe_path: Path) -> None:
     silence = transcribe_rmvpe(np.zeros(SR, dtype=np.float32), SR)
     assert silence is not None
@@ -488,6 +467,8 @@ def test_silence_and_noise_yield_no_notes(rmvpe_path: Path) -> None:
     assert noisy.notes == ()
 
 
+@pytest.mark.model
+@pytest.mark.gate
 def test_vocal_like_fixture_recall_at_least_80_percent(
     vocal_rmvpe: RmvpeTranscription,
 ) -> None:
@@ -495,6 +476,8 @@ def test_vocal_like_fixture_recall_at_least_80_percent(
     assert recall >= 0.80, f"pitch-class recall {recall:.2f} < 0.80 (never threshold-tune)"
 
 
+@pytest.mark.model
+@pytest.mark.gate
 def test_dual_source_gate_f1_on_generated_equivalents(
     vocal_dual: DualSourceTranscription,
     instrumental_dual: DualSourceTranscription,
@@ -510,6 +493,8 @@ def test_dual_source_gate_f1_on_generated_equivalents(
     assert _gate_count(f1s, 0.5) >= _required(len(f1s), 0.7), f"F1s={f1s}"
 
 
+@pytest.mark.model
+@pytest.mark.gate
 def test_tempo_and_bar_gates_via_production_a4(vocal_pcm: np.ndarray, rmvpe_path: Path) -> None:
     # rmvpe_path unused: gate runs on the same generated fixture as the
     # model tests, so it skips together with them when weights absent.
@@ -523,6 +508,8 @@ def test_tempo_and_bar_gates_via_production_a4(vocal_pcm: np.ndarray, rmvpe_path
     assert bar_err <= 2.0, f"bar err {bar_err:.2f}% > 2%"
 
 
+@pytest.mark.model
+@pytest.mark.gate
 def test_hook_gate_inapplicable_under_32s_policy(vocal_pcm: np.ndarray, rmvpe_path: Path) -> None:
     # Production A2 policy (DESIGN): files <32 s skip the hook search
     # and yield exactly one whole-file candidate, so a hook-IoU gate
@@ -536,6 +523,7 @@ def test_hook_gate_inapplicable_under_32s_policy(vocal_pcm: np.ndarray, rmvpe_pa
     assert AUDIO_SAMPLE_RATE == SR
 
 
+@pytest.mark.model
 def test_vocal_dual_agreement_boosts_confidence(
     vocal_dual: DualSourceTranscription,
 ) -> None:

@@ -6,7 +6,7 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
-from helpers import rich_melody_pcm
+from helpers import note_event, rich_melody_pcm
 
 from musso.sidecar import FIELD_REGISTRY, Segment, Sidecar, SidecarValidationError
 from musso.transcription import (
@@ -25,10 +25,6 @@ from musso.transcription import (
 )
 
 SR = 22050
-
-
-def _note(start: float, duration: float, midi: int, confidence: float = 0.9) -> NoteEvent:
-    return NoteEvent(start=start, duration=duration, midi=midi, confidence=confidence)
 
 
 def _transcription(
@@ -50,6 +46,8 @@ def _transcription(
     )
 
 
+# TODO(R3 #45): replace this test-local contour->transcription derivation
+# with the production contour->notes path once R3 implements it.
 def _contour_transcription(
     rows: list[tuple[int, float, float]],
     notes: tuple[NoteEvent, ...] = (),
@@ -65,20 +63,20 @@ def _contour_transcription(
 
 # Clear synthetic melody: dense, high-confidence, near-full coverage.
 _CLEAR_NOTES = tuple(
-    _note(0.5 * i, 0.45, midi, 0.9) for i, midi in enumerate([72, 74, 76, 79, 76, 74, 72, 74])
+    note_event(0.5 * i, 0.45, midi, 0.9) for i, midi in enumerate([72, 74, 76, 79, 76, 74, 72, 74])
 )
 # Weak/noise synthetic: sparse, low-confidence notes buried under
 # competing simultaneous notes (low dominant-line share).
 _WEAK_NOTES = (
-    _note(0.0, 0.1, 60, 0.15),
-    _note(0.0, 0.1, 67, 0.12),
-    _note(0.0, 0.1, 72, 0.1),
-    _note(0.5, 0.1, 62, 0.14),
-    _note(0.5, 0.1, 69, 0.11),
-    _note(0.5, 0.1, 74, 0.1),
-    _note(3.5, 0.1, 64, 0.13),
-    _note(3.5, 0.1, 71, 0.1),
-    _note(3.5, 0.1, 76, 0.09),
+    note_event(0.0, 0.1, 60, 0.15),
+    note_event(0.0, 0.1, 67, 0.12),
+    note_event(0.0, 0.1, 72, 0.1),
+    note_event(0.5, 0.1, 62, 0.14),
+    note_event(0.5, 0.1, 69, 0.11),
+    note_event(0.5, 0.1, 74, 0.1),
+    note_event(3.5, 0.1, 64, 0.13),
+    note_event(3.5, 0.1, 71, 0.1),
+    note_event(3.5, 0.1, 76, 0.09),
 )
 
 
@@ -108,10 +106,10 @@ def test_melody_confidence_formula_exact_values() -> None:
     #   coverage = 3 s union / 4 s = 0.75
     #   share = 3 s / (3 s + 3 s) = 0.5   ->  0.8 * 0.75 * 0.5 = 0.3
     notes = (
-        _note(0.0, 3.0, 48, 0.4),
-        _note(0.0, 1.0, 72, 0.8),
-        _note(1.0, 1.0, 74, 0.8),
-        _note(2.0, 1.0, 76, 0.8),
+        note_event(0.0, 3.0, 48, 0.4),
+        note_event(0.0, 1.0, 72, 0.8),
+        note_event(1.0, 1.0, 74, 0.8),
+        note_event(2.0, 1.0, 76, 0.8),
     )
     assert melody_confidence(_transcription(notes=notes), 4.0) == pytest.approx(0.3)
     # ProcessedLine: notes already are the dominant line, share = 1.0
@@ -121,9 +119,9 @@ def test_melody_confidence_formula_exact_values() -> None:
 
 def test_melody_confidence_empty_and_clamped() -> None:
     assert melody_confidence(_transcription(), 4.0) == 0.0
-    zero_duration = (_note(0.0, 0.0, 72, 0.9),)
+    zero_duration = (note_event(0.0, 0.0, 72, 0.9),)
     assert melody_confidence(_transcription(notes=zero_duration), 4.0) == 0.0
-    overconfident = (_note(0.0, 1.0, 72, 1.5),)
+    overconfident = (note_event(0.0, 1.0, 72, 1.5),)
     assert melody_confidence(_transcription(notes=overconfident), 1.0) == 1.0
 
 
@@ -132,16 +130,17 @@ def test_melody_confidence_invalid_inputs_raise() -> None:
     for segment_s in (0.0, -1.0, math.nan, math.inf):
         with pytest.raises(ValueError, match="segment_duration_s"):
             melody_confidence(transcription, segment_s)
-    bad_confidence = _transcription(notes=(_note(0.0, 1.0, 72, -0.1),))
+    bad_confidence = _transcription(notes=(note_event(0.0, 1.0, 72, -0.1),))
     with pytest.raises(ValueError, match="melody_confidence expects"):
         melody_confidence(bad_confidence, 4.0)
-    bad_duration = _transcription(notes=(_note(0.0, -1.0, 72, 0.5),))
+    bad_duration = _transcription(notes=(note_event(0.0, -1.0, 72, 0.5),))
     with pytest.raises(ValueError, match="melody_confidence expects"):
         melody_confidence(bad_duration, 4.0)
     with pytest.raises(TypeError, match="expects Transcription or ProcessedLine"):
         melody_confidence("nope", 4.0)  # type: ignore[arg-type]
 
 
+@pytest.mark.model
 def test_real_clear_melody_confidence_exceeds_noise_fixture() -> None:
     generated = [
         (round(0.3 + 0.55 * i, 3), round(0.75 + 0.55 * i, 3), midi)

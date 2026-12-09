@@ -13,6 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
+from musso.transcription import NoteEvent
+
 SLOW_STAGE_ENV = "MUSSO_TEST_SLOW_STAGE"
 DEFAULT_SAMPLE_RATE = 44100
 
@@ -157,3 +159,38 @@ def apply_slow_stage_hook() -> float:
     if seconds > 0:
         time.sleep(seconds)
     return max(seconds, 0.0)
+
+
+# --- exact-duplicate pure helpers shared across test modules ----------------
+
+
+def iou(start_a: float, end_a: float, start_b: float, end_b: float) -> float:
+    """Intersection-over-union of two time spans (0.0 when union is empty)."""
+    overlap = max(0.0, min(end_a, end_b) - max(start_a, start_b))
+    union = max(end_a, end_b) - min(start_a, start_b)
+    return overlap / union if union > 0.0 else 0.0
+
+
+def phase_error(phase_s: float, expected_s: float, bpm: float) -> float:
+    """Signed distance from ``phase_s`` to ``expected_s`` on a 4/4 bar grid."""
+    bar_s = 4.0 * 60.0 / bpm
+    return (phase_s - expected_s + bar_s / 2.0) % bar_s - bar_s / 2.0
+
+
+def chord_pcm(
+    notes: Sequence[tuple[int, float]],
+    seconds: float,
+    sample_rate: int = 22050,
+) -> np.ndarray:
+    """Float32 PCM of weighted sine partials: ``(midi, weight)`` per note."""
+    count = int(round(seconds * sample_rate))
+    t = np.arange(count, dtype=np.float64) / sample_rate
+    samples = np.zeros(count, dtype=np.float64)
+    for midi, weight in notes:
+        samples += weight * np.sin(2.0 * np.pi * midi_to_freq(midi) * t)
+    return samples.astype(np.float32)
+
+
+def note_event(start: float, duration: float, midi: int, confidence: float = 0.9) -> NoteEvent:
+    """``NoteEvent`` shorthand with the tests' usual 0.9 confidence."""
+    return NoteEvent(start=start, duration=duration, midi=midi, confidence=confidence)

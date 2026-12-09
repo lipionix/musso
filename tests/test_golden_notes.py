@@ -42,6 +42,8 @@ def test_fixture_header_and_no_audio() -> None:
 
 
 @pytest.mark.parametrize("case", _load()["cases"], ids=lambda c: str(c["name"]))
+@pytest.mark.model
+@pytest.mark.gate
 def test_golden_notes(case: dict[str, Any], tmp_path: Path) -> None:
     expected: list[list[float]] = case["notes"]
     wav = write_melody_wav(

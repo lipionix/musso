@@ -31,7 +31,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import midi_to_freq
+from helpers import iou, midi_to_freq
 
 from musso.analysis import (
     VOCAL_TERM_WEIGHT,
@@ -45,7 +45,7 @@ from musso.analysis import (
     vocal_repeat_count,
     vocal_repeat_term,
 )
-from musso.transcription import RmvpeContour, RmvpeTranscription, rmvpe_contour, rmvpe_model_path
+from musso.transcription import RmvpeContour, RmvpeTranscription, rmvpe_contour
 
 SR = 22050
 HOOK = [69, 72, 76, 79, 81, 79, 76, 72]
@@ -161,12 +161,6 @@ def _synthetic_f0() -> np.ndarray:
             stop = int((section_start + (index + 1) * note_s) * 100)
             f0[start:stop] = midi_to_freq(midi)
     return f0
-
-
-def _iou(start_a: float, end_a: float, start_b: float, end_b: float) -> float:
-    overlap = max(0.0, min(end_a, end_b) - max(start_a, start_b))
-    union = max(end_a, end_b) - min(start_a, start_b)
-    return overlap / union if union > 0.0 else 0.0
 
 
 @pytest.fixture(scope="module")
@@ -301,7 +295,7 @@ def test_fixture_base_ranking_recorded(fixture_analysis: CoarseAnalysis) -> None
     assert [(c.start_s, c.score) for c in base] == [(0.0, 24.0), (24.0, 24.0), (40.0, 16.0)]
     # Rank-1 base span is a decoy block, not a chorus occurrence.
     assert (
-        max(_iou(base[0].start_s, base[0].end_s, start, end) for start, end in CHORUS_INTERVALS)
+        max(iou(base[0].start_s, base[0].end_s, start, end) for start, end in CHORUS_INTERVALS)
         < 0.5
     )
 
@@ -313,7 +307,7 @@ def test_with_vocal_synthetic_f0_flips_rank1(fixture_analysis: CoarseAnalysis) -
     top = scored[0]
     assert (top.start_s, top.end_s) == pytest.approx((40.0, 48.0))
     assert max(
-        _iou(top.start_s, top.end_s, start, end) for start, end in CHORUS_INTERVALS
+        iou(top.start_s, top.end_s, start, end) for start, end in CHORUS_INTERVALS
     ) == pytest.approx(1.0)
     # Breakdown: base + vocal term (2 repeats x 8 s), decoys repeat 0 vocally.
     assert top.base_score == pytest.approx(16.0)
@@ -366,17 +360,6 @@ def test_vocal_candidate_record_fields(fixture_analysis: CoarseAnalysis) -> None
 
 
 @pytest.fixture(scope="module")
-def rmvpe_path() -> Path:
-    path = rmvpe_model_path()
-    if not path.is_file():
-        pytest.skip(
-            f"RMVPE weights absent at {path} (361 MB XDG-cache fetch; "
-            "see THIRD_PARTY.md) — skipping RMVPE model tests"
-        )
-    return path
-
-
-@pytest.fixture(scope="module")
 def fixture_contour(fixture_pcm: np.ndarray, rmvpe_path: Path) -> RmvpeContour:
     _ = rmvpe_path  # skip gate: shared module tests skip together without weights
     contour = rmvpe_contour(fixture_pcm, SR)
@@ -384,6 +367,8 @@ def fixture_contour(fixture_pcm: np.ndarray, rmvpe_path: Path) -> RmvpeContour:
     return contour
 
 
+@pytest.mark.model
+@pytest.mark.slow
 def test_rmvpe_chorus_ranks_top1_with_vocal_term(
     fixture_analysis: CoarseAnalysis, fixture_contour: RmvpeContour
 ) -> None:
@@ -396,7 +381,7 @@ def test_rmvpe_chorus_ranks_top1_with_vocal_term(
     top = scored[0]
     assert (top.start_s, top.end_s) == pytest.approx((40.0, 48.0))
     assert max(
-        _iou(top.start_s, top.end_s, start, end) for start, end in CHORUS_INTERVALS
+        iou(top.start_s, top.end_s, start, end) for start, end in CHORUS_INTERVALS
     ) == pytest.approx(1.0)
     assert top.base_score == pytest.approx(16.0)
     assert top.vocal_repeats == 2
@@ -405,6 +390,8 @@ def test_rmvpe_chorus_ranks_top1_with_vocal_term(
     assert [(item.vocal_repeats, item.vocal_term) for item in scored[1:]] == [(0, 0.0), (0, 0.0)]
 
 
+@pytest.mark.model
+@pytest.mark.slow
 def test_rmvpe_weight_zero_reproduces_base_ranking(
     fixture_analysis: CoarseAnalysis, fixture_contour: RmvpeContour
 ) -> None:
@@ -414,6 +401,8 @@ def test_rmvpe_weight_zero_reproduces_base_ranking(
     assert all(item.vocal_term == 0.0 for item in zero)
 
 
+@pytest.mark.model
+@pytest.mark.slow
 def test_from_pcm_end_to_end(
     fixture_pcm: np.ndarray,
     fixture_analysis: CoarseAnalysis,

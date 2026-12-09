@@ -79,6 +79,7 @@ def test_ported_constants_match_wheel_defaults() -> None:
     assert MIN_NOTE_LEN_FRAMES == 11
 
 
+@pytest.mark.model
 def test_model_metadata_matches_dumped_shapes() -> None:
     """Shapes come from the real session, recorded in the PR body."""
     onnxruntime = pytest.importorskip("onnxruntime")
@@ -99,6 +100,8 @@ def test_model_metadata_matches_dumped_shapes() -> None:
 
 
 @pytest.mark.parametrize("fixture_name", ["saw_pcm", "pulse_pcm"])
+@pytest.mark.model
+@pytest.mark.gate
 def test_pitch_class_recall_at_least_90_percent(
     fixture_name: str, request: pytest.FixtureRequest
 ) -> None:
@@ -111,6 +114,7 @@ def test_pitch_class_recall_at_least_90_percent(
     )
 
 
+@pytest.mark.model
 def test_output_shapes_and_dtypes(pulse_pcm: np.ndarray) -> None:
     result = transcribe(pulse_pcm, SR)
     assert result is not None
@@ -156,6 +160,7 @@ def test_programming_errors_raise(pulse_pcm: np.ndarray) -> None:
         transcribe([0.0] * 22050, SR)  # type: ignore[arg-type]
 
 
+@pytest.mark.model
 def test_silence_yields_no_notes() -> None:
     result = transcribe(np.zeros(SR, dtype=np.float32), SR)
     assert result is not None
@@ -163,10 +168,11 @@ def test_silence_yields_no_notes() -> None:
     assert result.posteriorgram.shape == (86, 264)
 
 
-def test_onnxruntime_import_is_lazy() -> None:
+def test_onnxruntime_and_scipy_imports_are_lazy() -> None:
     code = (
         "import sys; import musso.transcription; "
-        "assert 'onnxruntime' not in sys.modules, 'onnxruntime imported eagerly'; print('lazy-ok')"
+        "assert 'onnxruntime' not in sys.modules, 'onnxruntime imported eagerly'; "
+        "assert 'scipy' not in sys.modules, 'scipy imported eagerly'; print('lazy-ok')"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False
