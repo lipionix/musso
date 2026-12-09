@@ -1,10 +1,10 @@
-"""Synth package (S1-S6): primitives, voices, range render (S6).
+"""Synth package (S1-S7): primitives, voices, range render + seam.
 
 Re-export shim: every public ``musso.synth`` name from the pre-package
 module stays importable here so existing imports in preview/tests keep
 working untouched until preview is deleted by R1-R4 (issue #35 plan note),
 plus the S5 voice API from :mod:`musso.synth.voices` and the S6 range
-render from :mod:`musso.synth.render`.
+render / S7 seam from :mod:`musso.synth.render`.
 """
 
 from musso.synth.primitives import (
@@ -33,7 +33,23 @@ from musso.synth.primitives import (
     wow,
     wow_at_samples,
 )
-from musso.synth.render import FINALIZE_BITS, finalize, render_range
+from musso.synth.render import (
+    FINALIZE_BITS,
+    SEAM_BAND_HI_HZ,
+    SEAM_BAND_LO_HZ,
+    SEAM_INTERNAL_PERCENTILE,
+    SEAM_INTERNAL_WINDOW_S,
+    SEAM_MAX_BAND_DBFS,
+    SEAM_MAX_SECOND_DIFF_FS,
+    SEAM_WRAP_HALF_S,
+    SEAM_XF_S,
+    SeamMetrics,
+    apply_seam,
+    finalize,
+    render_loop,
+    render_range,
+    seam_metrics,
+)
 from musso.synth.voices import (
     BASS_HARM_GAIN,
     BASS_HARM_MULT,
@@ -126,6 +142,15 @@ __all__ = [
     "PAD_PULSE_DUTY",
     "PAD_PULSE_GAIN",
     "PAD_TRI_GAIN",
+    "SEAM_BAND_HI_HZ",
+    "SEAM_BAND_LO_HZ",
+    "SEAM_INTERNAL_PERCENTILE",
+    "SEAM_INTERNAL_WINDOW_S",
+    "SEAM_MAX_BAND_DBFS",
+    "SEAM_MAX_SECOND_DIFF_FS",
+    "SEAM_WRAP_HALF_S",
+    "SEAM_XF_S",
+    "SeamMetrics",
     "WOW_DEPTH_1",
     "WOW_DEPTH_2",
     "WOW_HZ_1",
@@ -133,6 +158,7 @@ __all__ = [
     "WOW_PERIOD_S",
     "LfsrState",
     "SynthState",
+    "apply_seam",
     "apply_lp",
     "bitcrush",
     "create_lfsr",
@@ -148,8 +174,10 @@ __all__ = [
     "render_bell",
     "render_hiss",
     "render_lead",
+    "render_loop",
     "render_pad",
     "render_range",
+    "seam_metrics",
     "tri4",
     "wow",
     "wow_at_samples",
