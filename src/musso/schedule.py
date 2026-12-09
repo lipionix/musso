@@ -12,9 +12,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, cast
 
 from musso.constants import SAMPLE_RATE
-from musso.transcription import NoteEvent, ProcessedLine
+from musso.transcription import ANNOTATIONS_FPS, NoteEvent, ProcessedLine
 
 if TYPE_CHECKING:  # noqa: E402
+    from musso.sidecar import Segment as _SidecarSegment  # noqa: E402
     from musso.sidecar import Sidecar  # noqa: E402
 
 SEED_NS = 0x4D5553534F31
@@ -222,6 +223,40 @@ def _check_notes(p: str, notes: tuple[NoteEvent, ...] | None) -> None:
         _num(f"{p}[{i}].confidence", n.confidence, 0.0, 1.0)
 
 
+def _validate_grid_fields(
+    melody_source: str | None, harmony_source: str | None, rung: str | None
+) -> str | None:
+    """Validate the R3 A6 cell fields; return the resolved rung.
+
+    Vocabulary and the frozen 9-cell table live in
+    :mod:`musso.analysis` (A6, #22) and are imported lazily (the
+    preset-import precedent below) so schedule stays import-light.
+    A rung supplied without both sources is vocabulary-checked only;
+    with both sources the rung (filled from the table when ``None``)
+    must match the cell.
+    """
+    if melody_source is None and harmony_source is None and rung is None:
+        return None
+    from musso.analysis import HARMONY_SOURCES, MELODY_SOURCES, RUNGS, rung_for
+
+    if melody_source is not None and melody_source not in MELODY_SOURCES:
+        raise _fail("melody_source", f"must be one of {MELODY_SOURCES}, got {melody_source!r}")
+    if harmony_source is not None and harmony_source not in HARMONY_SOURCES:
+        raise _fail("harmony_source", f"must be one of {HARMONY_SOURCES}, got {harmony_source!r}")
+    if rung is not None and rung not in RUNGS:
+        raise _fail("rung", f"must be one of {RUNGS}, got {rung!r}")
+    if melody_source is not None and harmony_source is not None:
+        expected = rung_for(melody_source, harmony_source)
+        if rung is not None and rung != expected:
+            raise _fail(
+                "rung",
+                f"must be {expected!r} for melody_source={melody_source!r} "
+                f"harmony_source={harmony_source!r}, got {rung!r}",
+            )
+        return expected
+    return rung
+
+
 @dataclass(frozen=True)
 class SegmentSchedule:
     pcm_hash: str
@@ -247,6 +282,15 @@ class SegmentSchedule:
     loop_repeats: int = 1  # n: loop = loop_repeats x unit
     drift_cycles: int = 1  # LP drift cycles per loop; hiss runs at 2x
     breath_gap_s: float = 0.0  # phrase's last IOI gap (R1 placement)
+    # Added by R3 (#45): generic-tier bell notes for a chord-tone
+    # melody (each note's ``confidence`` is its rank-clamped bell amp;
+    # the bell voice reads it via the additive ``amps`` parameter) and
+    # the A6 grid cell this schedule was planned from. Defaults None
+    # keep I1 constructions valid and render no bells (bit-identical).
+    bells: tuple[NoteEvent, ...] | None = None
+    melody_source: str | None = None
+    harmony_source: str | None = None
+    rung: str | None = None
 
     def __post_init__(self) -> None:
         _hex64("pcm_hash", self.pcm_hash)
@@ -276,6 +320,15 @@ class SegmentSchedule:
         _int("loop_repeats", self.loop_repeats, 1)
         _int("drift_cycles", self.drift_cycles, 1)
         _num("breath_gap_s", self.breath_gap_s, 0.0)
+        _check_notes("bells", self.bells)
+        resolved_rung = _validate_grid_fields(self.melody_source, self.harmony_source, self.rung)
+        if (
+            resolved_rung is not None
+            and self.melody_source is not None
+            and self.harmony_source is not None
+            and self.rung is None
+        ):
+            object.__setattr__(self, "rung", resolved_rung)
 
     @property
     def unit_length_samples(self) -> int:
@@ -314,6 +367,27 @@ LOOP_TARGET_DURATION_S = 64.0  # loop total target, closest feasible
 # starter (calibration V2/V6).
 DRIFT_CYCLES_PER_LOOP = 1
 _TONIC_REGISTER_CENTRE_MIDI = 74.0  # lead band (69..79) centre, fallback
+
+# --- R3 (issue #45): contour lead + generic bells ---------------------------
+# Starter pins (calibration V2/V6 owns tuning; DESIGN Appendix R3 row).
+# Contour derivation reuses the RMVPE segmentation scale points as
+# musso-cleanup starters; the bell quota is pinned here per the DESIGN
+# row "quota formula — unpinned (R3 pins)".
+CONTOUR_FRAME_DT_S = 1.0 / ANNOTATIONS_FPS  # BP contour fps 86 (22050//256)
+CONTOUR_SPLIT_ST = 0.7  # musso-cleanup: mirrors RMVPE_SPLIT_ST starter
+CONTOUR_MIN_NOTE_S = 0.08  # musso-cleanup: mirrors RMVPE_MIN_NOTE_S starter
+CONTOUR_THIN_KEEP_FRACTION = 0.5  # musso-cleanup: contour-lead density cut
+
+BELL_GAP_MIN_S = 1.5  # issue #45/DESIGN R3 row: bell onsets >= 1.5 s apart
+# musso-cleanup: full-energy quota rate; DESIGN C-01 starter band is
+# 5-10 bells/16 s (0.31-0.625/s), so 0.4/s sits inside that band.
+BELL_QUOTA_RATE_PER_S = 0.4
+BELL_AMP_MIN = 0.35  # musso-cleanup starter rank-clamp floor
+BELL_AMP_MAX = 1.0  # musso-cleanup starter rank-clamp ceiling
+# musso-cleanup: bell register floor; keeps every bell <= MIDI 83,
+# below the ~93 alias-risk revisit threshold recorded for #39.
+BELL_REGISTER_FLOOR_MIDI = 72
+BELL_NOTE_DURATION_S = 1.8  # synth-spec Bells span (voices.BELL_SPAN_S mirror)
 
 _MAJOR_QUALITIES: dict[int, tuple[str, tuple[str, ...]]] = {
     0: ("maj", ()),
@@ -571,6 +645,253 @@ def _phrase_density(phrase: tuple[NoteEvent, ...], unit_s: float) -> float:
     return min(1.0, covered / unit_s) if unit_s > 0.0 else 0.0
 
 
+def grid_label(schedule: SegmentSchedule) -> str | None:
+    """Stderr grid substring for a planned schedule (R3, issue #45).
+
+    ``grid melody=<melody_source> harmony=<harmony_source> rung=<rung>``
+    with fields emitted verbatim, or ``None`` when the schedule carries
+    no complete A6 cell (legacy/hand-built schedules).
+    """
+    if schedule.melody_source is None or schedule.harmony_source is None or schedule.rung is None:
+        return None
+    return (
+        f"grid melody={schedule.melody_source} harmony={schedule.harmony_source} "
+        f"rung={schedule.rung}"
+    )
+
+
+def grid_filename_suffix(schedule: SegmentSchedule) -> str:
+    """A6 filename suffix for the schedule's rung (``""`` when unset/L2)."""
+    if schedule.rung is None:
+        return ""
+    from musso.analysis import rung_filename_suffix
+
+    return rung_filename_suffix(schedule.rung)
+
+
+def _derive_contour_notes(
+    f0_hz: list[float] | None, voiced: list[bool] | None
+) -> tuple[NoteEvent, ...]:
+    """Contour notes from a sidecar BP contour pair (segment-local s).
+
+    Contiguous voiced runs (``voiced`` and f0 > 0) split where
+    consecutive frames jump >= ``CONTOUR_SPLIT_ST`` semitones; runs
+    shorter than ``CONTOUR_MIN_NOTE_S`` and runs whose median MIDI
+    falls outside 0..127 are dropped. Note pitch is the run's median
+    MIDI, rounded; confidence is 1.0 (thinning salience for derived
+    notes is duration, not confidence -- see :func:`plan_track`).
+    """
+    if not f0_hz or not voiced:
+        return ()
+    if len(f0_hz) != len(voiced):
+        raise _fail(
+            "segment.contour_f0_hz",
+            f"contour_f0_hz/contour_voiced length mismatch: {len(f0_hz)} != {len(voiced)}",
+        )
+    notes: list[NoteEvent] = []
+
+    def flush(start: int, end: int) -> None:
+        duration = (end - start) * CONTOUR_FRAME_DT_S
+        if duration < CONTOUR_MIN_NOTE_S:
+            return
+        midis = [
+            69.0 + 12.0 * math.log2(f0_hz[i] / 440.0) for i in range(start, end) if f0_hz[i] > 0.0
+        ]
+        if not midis:
+            return
+        midi = int(round(_median(midis)))
+        if not 0 <= midi <= 127:
+            return
+        notes.append(
+            NoteEvent(
+                start=start * CONTOUR_FRAME_DT_S,
+                duration=duration,
+                midi=midi,
+                confidence=1.0,
+            )
+        )
+
+    run_start: int | None = None
+    prev_midi: float | None = None
+    for i, (f0, is_voiced) in enumerate(zip(f0_hz, voiced, strict=True)):
+        if not is_voiced or f0 <= 0.0:
+            if run_start is not None:
+                flush(run_start, i)
+            run_start, prev_midi = None, None
+            continue
+        midi_float = 69.0 + 12.0 * math.log2(f0 / 440.0)
+        if (
+            run_start is not None
+            and prev_midi is not None
+            and abs(midi_float - prev_midi) >= CONTOUR_SPLIT_ST
+        ):
+            flush(run_start, i)
+            run_start = i
+        if run_start is None:
+            run_start = i
+        prev_midi = midi_float
+    if run_start is not None:
+        flush(run_start, len(f0_hz))
+    return tuple(notes)
+
+
+def _thin_by_salience(
+    notes: tuple[NoteEvent, ...],
+    saliences: list[float],
+    keep_fraction: float,
+) -> tuple[NoteEvent, ...]:
+    """Keep the top ``keep_fraction`` notes by salience (ties: earlier)."""
+    if len(notes) != len(saliences):
+        raise _fail("notes", f"notes/saliences length mismatch: {len(notes)} != {len(saliences)}")
+    if not notes:
+        return ()
+    if keep_fraction >= 1.0:
+        return tuple(sorted(notes, key=lambda n: (n.start, n.midi)))
+    keep_n = max(1, math.ceil(keep_fraction * len(notes)))
+    ranked = sorted(
+        zip(notes, saliences, strict=True),
+        key=lambda pair: (-pair[1], pair[0].start, pair[0].midi),
+    )
+    kept = [note for note, _sal in ranked[:keep_n]]
+    return tuple(sorted(kept, key=lambda n: (n.start, n.midi)))
+
+
+def _bell_triad_intervals(quality: str) -> tuple[int, int, int]:
+    """Triad intervals (root, third, fifth) by quality family.
+
+    musso-cleanup: mirrors the pad voicing families in
+    ``musso.synth.render`` (duplicated import-light; schedule cannot
+    import the synth package without a cycle).
+    """
+    lowered = quality.strip().lower()
+    if "dim" in lowered:
+        return (0, 3, 6)  # musso-cleanup: diminished triad
+    if "aug" in lowered or quality.strip() == "+":
+        return (0, 4, 8)  # musso-cleanup: augmented triad
+    if lowered.startswith("maj") or quality.strip() == "M":
+        return (0, 4, 7)  # musso-cleanup: major triad
+    if lowered.startswith("m"):
+        return (0, 3, 7)  # musso-cleanup: minor triad
+    raise _fail("slot.quality", f"unsupported quality {quality!r} for bell placement")
+
+
+def _plan_bells(
+    unit_roots: tuple[int, ...],
+    unit_qualities: tuple[tuple[str, tuple[str, ...]], ...],
+    slot_energy: list[float] | None,
+    *,
+    bar_s: float,
+    unit_s: float,
+) -> tuple[NoteEvent, ...]:
+    """One unit of generic bells (R3 quota starter, issue #45).
+
+    Quota per unit: ``js_round(BELL_QUOTA_RATE_PER_S * unit_s *
+    mean(e / max e))`` capped at ``floor(unit_s / BELL_GAP_MIN_S)``,
+    where ``e`` is the segment ``slot_energy`` for the unit's bars
+    (default 1.0 per bar when absent/short-padded with the last
+    value; musso-cleanup starter: energies index unit bars directly,
+    with no bar-phase realignment). The highest-energy slots win
+    (ties: earlier slot); a
+    bell sits at its slot start on a rotating chord tone at/above
+    ``BELL_REGISTER_FLOOR_MIDI``. Amps (note ``confidence``) are
+    ``BELL_AMP_MIN + (BELL_AMP_MAX - BELL_AMP_MIN) * (e / max e)`` --
+    energy-rank monotonic, clamped to the amp band. Onsets are then
+    gap-filtered (cyclically within the unit, so the repeated unit
+    tiling keeps >= ``BELL_GAP_MIN_S`` everywhere).
+    """
+    n_slots = len(unit_roots)
+    if slot_energy:
+        energies = [
+            float(slot_energy[i]) if i < len(slot_energy) else float(slot_energy[-1])
+            for i in range(n_slots)
+        ]
+    else:
+        energies = [1.0] * n_slots
+    max_energy = max(energies) if energies else 0.0
+    if max_energy <= 0.0 or unit_s <= 0.0:
+        return ()
+    norm_mean = sum(e / max_energy for e in energies) / len(energies)
+    quota = _js_round(BELL_QUOTA_RATE_PER_S * unit_s * norm_mean)
+    quota = min(quota, int(unit_s // BELL_GAP_MIN_S), n_slots)
+    if quota <= 0:
+        return ()
+    chosen = sorted(sorted(range(n_slots), key=lambda i: (-energies[i], i))[:quota])
+    candidates: list[NoteEvent] = []
+    for rotation, slot_index in enumerate(chosen):
+        root_pc = unit_roots[slot_index]
+        intervals = _bell_triad_intervals(unit_qualities[slot_index][0])
+        pc = (root_pc + intervals[rotation % len(intervals)]) % 12
+        midi = BELL_REGISTER_FLOOR_MIDI + (pc - BELL_REGISTER_FLOOR_MIDI) % 12
+        amp = BELL_AMP_MIN + (BELL_AMP_MAX - BELL_AMP_MIN) * (energies[slot_index] / max_energy)
+        candidates.append(
+            NoteEvent(
+                start=slot_index * bar_s,
+                duration=BELL_NOTE_DURATION_S,
+                midi=int(midi),
+                confidence=float(min(max(amp, BELL_AMP_MIN), BELL_AMP_MAX)),
+            )
+        )
+    kept: list[NoteEvent] = []
+    for cand in candidates:
+        if kept and cand.start - kept[-1].start < BELL_GAP_MIN_S - 1e-9:
+            continue
+        kept.append(cand)
+    while len(kept) > 1 and unit_s - kept[-1].start + kept[0].start < BELL_GAP_MIN_S - 1e-9:
+        kept.pop()
+    return tuple(kept)
+
+
+def _effective_grid(
+    segment: "_SidecarSegment", base: str
+) -> tuple[str | None, str | None, str | None]:
+    """Effective A6 cell for the chosen segment (R3, issue #45).
+
+    Explicit segment fields win (rung filled/checked against the
+    frozen table). When they are absent but raw A6 scores are stored
+    on the segment, the cell is derived with
+    :func:`musso.analysis.confidence_grid`. With neither, returns
+    the (possibly partial) stored fields unchanged -- legacy
+    sidecars keep their pre-R3 planning path exactly.
+    """
+    melody_source = segment.melody_source
+    harmony_source = segment.harmony_source
+    rung = segment.rung
+    if melody_source is not None and harmony_source is not None:
+        from musso.analysis import rung_for
+
+        expected = rung_for(melody_source, harmony_source)
+        if rung is not None and rung != expected:
+            raise _fail(
+                f"{base}.rung",
+                f"must be {expected!r} for melody_source={melody_source!r} "
+                f"harmony_source={harmony_source!r}, got {rung!r}",
+            )
+        return melody_source, harmony_source, expected
+    raw_present = (
+        segment.melody_confidence is not None
+        or segment.contour_voiced is not None
+        or segment.contour_voiced_fraction is not None
+        or segment.tonic_margin is not None
+        or segment.bass_hint_agreement is not None
+    )
+    if not raw_present:
+        return melody_source, harmony_source, rung
+    from musso.analysis import confidence_grid, contour_voiced_fraction, rung_for
+
+    cvf = segment.contour_voiced_fraction
+    if cvf is None:
+        cvf = contour_voiced_fraction(segment.contour_voiced)
+    grid = confidence_grid(
+        melody_confidence=segment.melody_confidence,
+        contour_voiced_fraction=cvf,
+        tonic_margin=segment.tonic_margin,
+        bass_hint_agreement=segment.bass_hint_agreement,
+    )
+    resolved_melody = melody_source if melody_source is not None else grid.melody_source
+    resolved_harmony = harmony_source if harmony_source is not None else grid.harmony_source
+    return resolved_melody, resolved_harmony, rung_for(resolved_melody, resolved_harmony)
+
+
 def plan_track(
     sidecar: "Sidecar",
     melody: ProcessedLine | None = None,
@@ -580,8 +901,23 @@ def plan_track(
     """Plan one track's loop schedule from its sidecar (R1, #42).
 
     Pure: no audio, no sidecar mutation. ``melody`` is T2.3's
-    already-folded phrase (:class:`musso.transcription.ProcessedLine`);
-    ``None`` plans pad/bass only and R3 owns the contour path.
+    already-folded phrase (:class:`musso.transcription.ProcessedLine`).
+
+    R3 (issue #45) grid behaviour, keyed by the chosen segment's
+    effective A6 cell (explicit ``melody_source``/``harmony_source``/
+    ``rung`` fields, else derived from stored raw scores via
+    :func:`musso.analysis.confidence_grid`; with neither, the legacy
+    R1 path below is unchanged): ``transcribed`` keeps the passed
+    phrase on the lead voice at full density (hook-led, #43);
+    ``contour`` derives notes from the persisted BP contour pair
+    (segment-local, clipped to one unit) and thins them by salience
+    (duration; confidence for an explicit-phrase fallback) to
+    ``CONTOUR_THIN_KEEP_FRACTION`` on the lead voice; ``chord-tone``
+    drops the lead and plans generic bells (:func:`_plan_bells`
+    slot-energy quota) repeated per unit. ``harmony_source="drone"``
+    forces every slot root to the tonic; fitted/detected keep the
+    R1 slots. The cell is copied onto the schedule
+    (``melody_source``/``harmony_source``/``rung``/``bells``).
 
     Segment: A2's chosen record when present, else rank-1 by score.
     Slots: A5 half-bar hints merged to 1-bar slots (dominant root by
@@ -593,9 +929,11 @@ def plan_track(
     identical phrase at each unit start (never stretched, notes kept
     only when starting inside the loop); ``breath_gap_s`` records the
     phrase's last IOI gap. Register centre: median MIDI of the folded
-    phrase, else the tonic-PC fallback nearest the lead band centre.
-    Density target: phrase occupancy of one unit (contour voiced
-    fraction / melody confidence / 0.0 fallbacks). Gains: I1 defaults
+    phrase, else the tonic-PC fallback nearest the lead band centre
+    (bells are not the folded melody, so chord-tone keeps the
+    fallback). Density target: lead-phrase occupancy of one unit,
+    bell occupancy for chord-tone, else contour voiced fraction /
+    melody confidence / 0.0 fallbacks. Gains: I1 defaults
     (pad/lead/bass/hiss 1.0, trim/common 0.0 — C3 overwrites the
     latter); drift pinned at ``DRIFT_CYCLES_PER_LOOP`` cycles/loop
     (hiss 2x). Seed derives from ``pcm_hash`` only (I1), so it is
@@ -635,17 +973,21 @@ def plan_track(
     repeats = max(n_min, n_star)
     loop_s = repeats * unit_s
 
-    unit_roots = _unit_roots(
-        segment.start_s,
-        segment.end_s,
-        tempo_bpm=tempo_bpm,
-        bar_phase_s=float(segment.bar_phase_s),
-        unit_bars=unit_bars,
-        bass_root_hints=segment.bass_root_hints,
-        pc_hist=segment.pc_hist,
-        tonic_pc=tonic_pc,
-        mode=mode,
-    )
+    melody_source, harmony_source, rung = _effective_grid(segment, base)
+    if harmony_source == "drone":
+        unit_roots = (tonic_pc,) * unit_bars
+    else:
+        unit_roots = _unit_roots(
+            segment.start_s,
+            segment.end_s,
+            tempo_bpm=tempo_bpm,
+            bar_phase_s=float(segment.bar_phase_s),
+            unit_bars=unit_bars,
+            bass_root_hints=segment.bass_root_hints,
+            pc_hist=segment.pc_hist,
+            tonic_pc=tonic_pc,
+            mode=mode,
+        )
     unit_qualities = tuple(_quality_for(root, tonic_pc, mode) for root in unit_roots)
     slots = tuple(
         Slot(
@@ -659,7 +1001,37 @@ def plan_track(
         for bar_index in range(unit_bars)
     )
 
-    phrase = melody.notes if melody is not None else ()
+    explicit_phrase = melody.notes if melody is not None else ()
+    bell_phrase: tuple[NoteEvent, ...] = ()
+    if melody_source == "chord-tone":
+        phrase: tuple[NoteEvent, ...] = ()
+        bell_phrase = _plan_bells(
+            unit_roots,
+            unit_qualities,
+            segment.slot_energy,
+            bar_s=bar_s,
+            unit_s=unit_s,
+        )
+    elif melody_source == "contour":
+        derived = tuple(
+            note
+            for note in _derive_contour_notes(segment.contour_f0_hz, segment.contour_voiced)
+            if note.start < unit_s
+        )
+        if derived:
+            phrase = _thin_by_salience(
+                derived, [note.duration for note in derived], CONTOUR_THIN_KEEP_FRACTION
+            )
+        elif explicit_phrase:
+            phrase = _thin_by_salience(
+                explicit_phrase,
+                [note.confidence for note in explicit_phrase],
+                CONTOUR_THIN_KEEP_FRACTION,
+            )
+        else:
+            phrase = ()
+    else:
+        phrase = explicit_phrase
     if len(phrase) >= 2:
         breath_gap_s = max(0.0, phrase[-1].start - phrase[-2].start)
     elif phrase:
@@ -668,6 +1040,11 @@ def plan_track(
         breath_gap_s = 0.0
     repeated_melody = (
         _repeat_per_unit(phrase, unit_s=unit_s, repeats=repeats, loop_s=loop_s) if phrase else ()
+    )
+    repeated_bells = (
+        _repeat_per_unit(bell_phrase, unit_s=unit_s, repeats=repeats, loop_s=loop_s)
+        if bell_phrase
+        else ()
     )
 
     bass_notes: tuple[NoteEvent, ...] = ()
@@ -682,6 +1059,9 @@ def plan_track(
     if phrase:
         density_target = _phrase_density(phrase, unit_s)
         register_centre = _median([float(note.midi) for note in phrase])
+    elif bell_phrase:
+        density_target = _phrase_density(bell_phrase, unit_s)
+        register_centre = _tonic_register_centre(tonic_pc)
     else:
         register_centre = _tonic_register_centre(tonic_pc)
         if segment.contour_voiced:
@@ -717,4 +1097,8 @@ def plan_track(
         loop_repeats=repeats,
         drift_cycles=DRIFT_CYCLES_PER_LOOP,
         breath_gap_s=breath_gap_s,
+        bells=repeated_bells if repeated_bells else None,
+        melody_source=melody_source,
+        harmony_source=harmony_source,
+        rung=rung,
     )

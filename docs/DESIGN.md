@@ -575,7 +575,7 @@ relative gate; `L = −0.691 + 10·log10(mean of kept z_j)`.
 | True-peak anchor | TP ≤−1.0 dBTP post-finalize — starter | #43; #49 | V2/V6 |
 | R2 acceptance tolerances | bus-excl-hiss within ±0.5 LU of TARGET_I_LUFS; post-crush re-measure within ±0.7 LU; GR >1.5 dB = fail → attenuate — test gates | #43 | V2 |
 | Recall check (R2b) | render-vs-source pitch-class F1 (onset ±50 ms, loop-local) <0.5 on present notes → rung label downgraded one step — starter threshold | #44 | V2/V6 |
-| Generic-tier bells (R3) | density from slot-energy quota, gaps ≥1.5 s, amps rank-clamped; quota formula — unpinned (R3 pins) — starter | #45 | V2/V6 |
+| Generic-tier bells (R3) | density from slot-energy quota, gaps ≥1.5 s, amps rank-clamped; quota pinned starter by R3 (#45, `musso.schedule`): per unit `js_round(0.4/s × unit_s × mean(e/max e))` capped at `floor(unit_s/1.5)`, highest-energy slots win, amps `0.35 + 0.65×(e/max e)` (note confidence), register floor MIDI 72; contour rung lead thinned to top-0.5 by salience (`musso.schedule.CONTOUR_THIN_KEEP_FRACTION`) | #45 | V2/V6 |
 | Refuse duration (R4) | refuse inputs <6 s / silent / corrupt, exit 1; <32 s = whole-file segment | #46; DESIGN C-11 | V6 |
 | Cache-hit gate (R4) | rerun median-of-3 wall-time <10% of cold median-of-3 on same 30 s fixture (record-only below floor) — test gate | #46 | V2 |
 
@@ -654,7 +654,7 @@ Calibration owner: V6 (published constants, not tuned).
 
 Unpinned gaps carried forward (named owner must pin before use): A6 grid
 thresholds (V2), lead-echo IOI cutoff (S5), hiss seed derivation (S2),
-deviation budget (R1/S5), R3 bell quota formula (R3), join
+deviation budget (R1/S5), join
 morph duration choice (C2), density extreme caps beyond 14 notes/unit
 +C-01 ratio (V2). The C3 ≤3 LU boundary gate vs C-05 ≤1.0 LU per-join
 step conflict is flagged in the C3 row for V2/V6 reconciliation.

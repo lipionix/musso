@@ -54,8 +54,11 @@ seed (``SynthState(seed=hiss_seed(schedule.seed), sr=schedule.sr)`` for
 a standalone loop; collection renders thread one state across
 schedules). ``trim_db``/``common_db`` are NOT applied here (pre-crush
 caller gains, #43); ``transpose_st`` is applied at planning time (#42/
-#47) to the loop-local notes; bells have no I1 schedule field yet (R3
-placement, #45) so no bell bus is rendered; ``render_range`` itself
+#47) to the loop-local notes; bells render only when the schedule
+carries R3 ``bells`` (#45, chord-tone tier), on the lead bus gain
+(I1 gains are frozen {pad, lead, bass, hiss}) with per-note amps
+from each bell note's confidence, so schedules without bells render
+bit-identically; ``render_range`` itself
 renders schedule-local spans without loop wrapping — wrapping is the
 S7 seam blend (``render_loop``/``apply_seam``, #37) over the loop
 length carried by the schedule (#42).
@@ -113,7 +116,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from musso.loudness import gain_reduction_db, measure_loudness, true_peak_dbfs
 from musso.plan import CollectionPlan, PlannedTrack
-from musso.schedule import Key, SegmentSchedule, Slot
+from musso.schedule import Key, SegmentSchedule, Slot, grid_label
 from musso.synth.primitives import (
     PAD_LP_HZ,
     SynthState,
@@ -133,6 +136,7 @@ from musso.synth.voices import (
     PAD_TRI_GAIN,
     hiss_seed,
     render_bass,
+    render_bell,
     render_hiss,
     render_lead,
 )
@@ -142,6 +146,10 @@ F64 = NDArray[np.float64]
 
 # synth-spec S6/range-render (DESIGN §11 table, #36): finalize = bitcrush-10 + clamp only.
 FINALIZE_BITS = 10
+# A6 filename suffixes by rung (frozen table in musso.analysis.GRID_SUFFIXES,
+# mirrored here import-light for RenderedTrack.filename_suffix, R3 #45).
+_RUNG_FILENAME_SUFFIXES = {"L2": "", "L1": "-L1", "L0": "-L0"}
+
 # musso-cleanup: int16 full-scale mapping (DESIGN pins bitcrush+clamp, not the int16 scale).
 _INT16_FULL_SCALE = 32767  # musso-cleanup: int16 max positive level
 _INT16_MIN = -32768  # musso-cleanup: int16 range low bound
@@ -341,8 +349,9 @@ def render_range(
 ) -> tuple[NDArray[np.float32], SynthState]:
     """Render schedule time ``[t0, t1)`` seconds -> ``(pcm_f32, state_out)``.
 
-    Pre-crush mix (float32) of pad/lead/bass/hiss at the effective bus
-    gains at absolute sample indices ``round(t0*sr) .. round(t1*sr)``
+    Pre-crush mix (float32) of pad/lead/bass/hiss (plus bells on the
+    lead bus when ``schedule.bells`` is present, R3 #45) at the
+    effective bus gains at absolute sample indices ``round(t0*sr) .. round(t1*sr)``
     (``sr = schedule.sr``); ``state_out`` is a clone of ``state``
     advanced by the rendered samples (input never mutated). See the
     module docstring for the state contract. Chunking is internal:
@@ -388,6 +397,17 @@ def render_range(
         gain=gains["bass"],
         start_sample=n0,
     )
+    # R3 (#45) additive bell bus: only when bells are planned, so the
+    # no-bells path above stays bit-identical (bell LP state untouched).
+    if schedule.bells:
+        mix = mix + render_bell(
+            out,
+            schedule.bells,
+            total_samples=count,
+            gain=gains["lead"],
+            start_sample=n0,
+            amps=[note.confidence for note in schedule.bells],
+        )
     mix = mix + render_hiss(out, count, gain=gains["hiss"])
     out.t_samples += count
     return np.asarray(mix, dtype=np.float32), out
@@ -708,7 +728,9 @@ class RenderedTrack:
     loop with the S8 meter, so ``crush_shift_lu`` documents the crush
     shift. ``gain_reduction_db`` is the S8 tanh-ceiling figure (0.0
     when no waveshaper ran — attenuation is not GR). ``seam`` scores
-    the final pre-crush mix with the one S7 metric.
+    the final pre-crush mix with the one S7 metric. ``rung``/
+    ``grid_label`` copy the schedule's R3 A6 cell (issue #45;
+    ``filename_suffix`` derives the A6 suffix from ``rung``).
     """
 
     pcm: NDArray[np.int16]
@@ -729,6 +751,17 @@ class RenderedTrack:
     post_crush_lufs: float
     post_crush_true_peak_dbfs: float
     seam: SeamMetrics
+    # R3 (#45): A6 cell copied from the schedule (None on legacy
+    # schedules); `label` stays HOOK_SKETCH_LABEL regardless.
+    rung: str | None = None
+    grid_label: str | None = None
+
+    @property
+    def filename_suffix(self) -> str:
+        """A6 output filename suffix for ``rung`` (``""`` when unset/L2)."""
+        if self.rung is None:
+            return ""
+        return _RUNG_FILENAME_SUFFIXES[self.rung]
 
     @property
     def loop_length_samples(self) -> int:
@@ -771,7 +804,11 @@ def render_track(
 
     The result always carries ``label == HOOK_SKETCH_LABEL``; when
     ``report`` is given (the CLI passes its stderr stream) one line
-    with the label and headline metrics is printed there too.
+    with the label and headline metrics is printed there too. When
+    the schedule carries an R3 A6 cell (#45), that report line is
+    prefixed with ``grid melody=... harmony=... rung=...`` and the
+    result copies ``rung``/``grid_label`` (legacy schedules print
+    the pre-#45 line unchanged).
 
     Raises ``ValueError`` for a non-finite target, a missing schedule
     seed/tempo (via ``render_loop``), or a silent bus (LUFS -inf:
@@ -876,10 +913,13 @@ def render_track(
         post_crush_lufs=float(post_crush_db),
         post_crush_true_peak_dbfs=float(post_tp_db),
         seam=seam_metrics(mix, sr),
+        rung=schedule.rung,
+        grid_label=grid_label(schedule),
     )
     if report is not None:
+        grid_prefix = f"{result.grid_label} | " if result.grid_label is not None else ""
         print(
-            f"{HOOK_SKETCH_LABEL} | bus {before_db:.2f} -> {after_db:.2f} LUFS "
+            f"{grid_prefix}{HOOK_SKETCH_LABEL} | bus {before_db:.2f} -> {after_db:.2f} LUFS "
             f"(target {target:.2f}), hiss {hiss_rms_db:.1f} dB re bus RMS, "
             f"GR {gr_db:.2f} dB, post-crush TP {post_tp_db:.2f} dBTP, "
             f"seam passed={result.seam.passed}",
