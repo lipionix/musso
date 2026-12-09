@@ -509,6 +509,7 @@ def _transposed_schedule(
         slots=slots,
         melody=_shifted_notes(schedule.melody, shift_st, f"{path}.melody"),
         bassline=_shifted_notes(schedule.bassline, shift_st, f"{path}.bassline"),
+        bells=_shifted_notes(schedule.bells, shift_st, f"{path}.bells"),
         density_target=density_target,
         register_centre=register,
         transpose_st=schedule.transpose_st + shift_st,
