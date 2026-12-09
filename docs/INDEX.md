@@ -32,7 +32,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.constants (`src/musso/constants.py`)
 
 - Public symbols: — (stub)
-- Tests: tests/test_sr_param.py, tests/test_voices.py
+- Tests: tests/test_schedule.py, tests/test_sr_param.py, tests/test_voices.py
 
 ## musso.decode (`src/musso/decode.py`)
 
