@@ -11,10 +11,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
+from musso.constants import SAMPLE_RATE
 from musso.transcription import NoteEvent
 
 SEED_NS = 0x4D5553534F31
-DEFAULT_SR = 22050
+DEFAULT_SR = SAMPLE_RATE
 _M64 = 0xFFFFFFFFFFFFFFFF
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 

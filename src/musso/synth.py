@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from musso.constants import SAMPLE_RATE
+
 F64 = NDArray[np.float64]
 
 
@@ -67,7 +69,7 @@ def wow(t: ArrayLike) -> F64:
     )
 
 
-def wow_at_samples(n: ArrayLike, sr: float) -> F64:
+def wow_at_samples(n: ArrayLike, sr: float = SAMPLE_RATE) -> F64:
     """Wow at absolute sample indices ``n``: ``wow(n / sr)`` (issue #33)."""
     if sr <= 0:
         raise ValueError(f"sr must be positive, got {sr!r}")
@@ -81,7 +83,7 @@ def _sin_prefix(n: F64, freq: float, sr: float) -> F64:
 
 
 def integrated_phase(
-    n: ArrayLike, hz: float, sr: float, *, phase0: float = 0.0, start: int = 0
+    n: ArrayLike, hz: float, sr: float = SAMPLE_RATE, *, phase0: float = 0.0, start: int = 0
 ) -> F64:
     """Voice phase in cycles at absolute sample indices ``n`` (issue #33):
     ``phase0 + sum_{i=start}^{n-1} hz·wow(i/sr)/sr`` — the cumsum definition,
@@ -128,7 +130,7 @@ class LfsrState:
         self.out = 1.0 if self.reg & 1 else -1.0
         return self.out
 
-    def sample(self, hz: float, sr: float) -> float:
+    def sample(self, hz: float, sr: float = SAMPLE_RATE) -> float:
         """Advance the float clock accumulator by ``max(1, hz)/sr`` for one
         output sample; clock while ``acc >= 1``, hold ``out`` between clocks."""
         self.acc += max(1.0, hz) / sr
@@ -137,7 +139,7 @@ class LfsrState:
             self.clock()
         return self.out
 
-    def generate(self, n: int, hz: float, sr: float) -> F64:
+    def generate(self, n: int, hz: float, sr: float = SAMPLE_RATE) -> F64:
         """``n`` clocked samples at ``hz``/``sr``, sequentially (state carried)."""
         out = np.empty(n, dtype=np.float64)
         for i in range(n):
@@ -169,7 +171,7 @@ HISS_LP_HZ = 2400.0
 LP_BUSES: tuple[str, ...] = ("pad", "bell", "hiss", "lead")
 
 
-def lp_alpha(fc: float, sr: float) -> float:
+def lp_alpha(fc: float, sr: float = SAMPLE_RATE) -> float:
     """1-pole LP coefficient ``a = 1 - exp(-2π·fc/sr)`` (DESIGN Synth)."""
     return 1.0 - math.exp(-2.0 * math.pi * fc / sr)
 
@@ -200,11 +202,14 @@ class SynthState:
 
     Plain mutable dataclass. ``seed`` is retained so :meth:`reset` re-seeds
     the hiss LFSR (mode 15) identically; the schedule-seed derivation is
-    owned by the hiss voice (#35). ``fc``/``sr`` are per-call parameters of
-    :meth:`lp` — no sample rate is assumed here (#34 threads it through).
+    owned by the hiss voice (#35). ``sr`` carries the schedule render rate
+    (default :data:`musso.constants.SAMPLE_RATE`; issue #34) and is the
+    fallback for :meth:`lp`/:meth:`wow_phase` when no per-call ``sr`` is
+    given; ``fc`` stays a per-call parameter of :meth:`lp`.
     """
 
     seed: int
+    sr: int = SAMPLE_RATE
     t_samples: int = 0
     lfsr_state: LfsrState = field(init=False)
     lp_zi: dict[str, F64] = field(default_factory=_zero_lp_zi)
@@ -213,6 +218,8 @@ class SynthState:
     drift_phase: float = 0.0
 
     def __post_init__(self) -> None:
+        if isinstance(self.sr, bool) or not isinstance(self.sr, int) or self.sr <= 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueError(f"sr must be a positive int, got {self.sr!r}")
         self.lfsr_state = create_lfsr(15, self.seed)
 
     def reset(self) -> None:
@@ -229,20 +236,29 @@ class SynthState:
         never touches the original (including LP arrays and pad phases)."""
         return copy.deepcopy(self)
 
-    def lp(self, bus: str, x: ArrayLike, fc: float, sr: float) -> F64:
-        """Run one LP block on ``bus``, carrying its ``zi`` in this state."""
+    def lp(self, bus: str, x: ArrayLike, fc: float, sr: float | None = None) -> F64:
+        """Run one LP block on ``bus``, carrying its ``zi`` in this state.
+
+        ``sr=None`` (default) uses the state's schedule ``sr``.
+        """
         if bus not in self.lp_zi:
             raise ValueError(f"unknown lp bus {bus!r}, expected one of {LP_BUSES}")
-        y, zi = apply_lp(x, fc, sr, self.lp_zi[bus])
+        y, zi = apply_lp(x, fc, self.sr if sr is None else sr, self.lp_zi[bus])
         self.lp_zi[bus] = zi
         return y
 
     def wow_phase(
-        self, hz: float, sr: float, count: int, phase0: float = 0.0, start: int | None = None
+        self,
+        hz: float,
+        sr: float | None = None,
+        count: int = 0,
+        phase0: float = 0.0,
+        start: int | None = None,
     ) -> F64:
         """Phases for the next ``count`` samples from the wow clock (issue #33):
         ``integrated_phase(t_samples .. t_samples+count-1, hz, sr, ...)`` with
-        anchor ``start`` defaulting to ``t_samples``. Pure read — advancing
+        anchor ``start`` defaulting to ``t_samples``. ``sr=None`` (default)
+        uses the state's schedule ``sr``. Pure read — advancing
         ``t_samples`` between blocks (by ``count``) keeps split renders
         bit-identical to whole renders; ``reset()`` rewinds the clock to 0.
         """
@@ -250,4 +266,4 @@ class SynthState:
             raise ValueError(f"count must be >= 0, got {count!r}")
         anchor = self.t_samples if start is None else start
         idx = self.t_samples + np.arange(count)
-        return integrated_phase(idx, hz, sr, phase0=phase0, start=anchor)
+        return integrated_phase(idx, hz, self.sr if sr is None else sr, phase0=phase0, start=anchor)

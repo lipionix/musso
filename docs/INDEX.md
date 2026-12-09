@@ -12,7 +12,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.analysis (`src/musso/analysis.py`)
 
 - Public symbols: AggregatedFrames, CoarseAnalysis, ConfidenceGrid, KeyCandidate, RefinedTempo, SegmentCandidate, SegmentStats, SpectralPeak, TempoEstimate, TonicEstimate, VocalSegmentCandidate, WholeTrackKeyAnalysis, aggregate_frames, analyze_coarse, analyze_tonic_tuning, bass_hint_agreement_from_hints, bass_transition_weight, chosen_segment, classify_harmony_source, classify_melody_source, confidence_grid, contour_voiced_fraction, correlate_key_templates, estimate_tempo, estimate_tempo_from_pcm, estimate_tonic, estimate_tuning_cents, frame_spectral_peaks, key_disagreement, ks_template, mean_centroid_hz, onset_envelope, pc_histogram, posteriorgram_pc_histogram, refine_tempo, rung_filename_suffix, rung_for, segment_candidates, segment_candidates_from_chroma, segment_candidates_with_vocal, segment_candidates_with_vocal_from_pcm, segment_stats, shift_posteriorgram, smooth_bass_roots, spectral_peaks, store_confidence_grid, store_refined_tempo, store_segment_candidates, store_segment_stats, vocal_chroma_from_f0, vocal_repeat_count, vocal_repeat_term
-- Tests: tests/test_analysis_candidates.py, tests/test_analysis_coarse.py, tests/test_analysis_librosa.py, tests/test_analysis_tonic.py, tests/test_grid.py, tests/test_rmvpe.py, tests/test_segment_stats.py, tests/test_tempo.py, tests/test_tempo_refine.py, tests/test_vocal_ssm.py
+- Tests: tests/test_analysis_candidates.py, tests/test_analysis_coarse.py, tests/test_analysis_librosa.py, tests/test_analysis_tonic.py, tests/test_grid.py, tests/test_rmvpe.py, tests/test_segment_stats.py, tests/test_sr_param.py, tests/test_tempo.py, tests/test_tempo_refine.py, tests/test_vocal_ssm.py
 
 ## musso.analysis_librosa (`src/musso/analysis_librosa.py`)
 
@@ -28,6 +28,11 @@ grep the symbol, or read the section banners in large modules).
 
 - Public symbols: main
 - Tests: tests/test_doctor.py, tests/test_v0_preview.py
+
+## musso.constants (`src/musso/constants.py`)
+
+- Public symbols: — (stub)
+- Tests: tests/test_sr_param.py
 
 ## musso.decode (`src/musso/decode.py`)
 
@@ -52,7 +57,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.schedule (`src/musso/schedule.py`)
 
 - Public symbols: Gains, Journal, Key, Overrides, Segment, SegmentSchedule, Slot, Tempo, TrackAdded, derive_seed, splitmix64
-- Tests: tests/test_schedule_iface.py
+- Tests: tests/test_schedule_iface.py, tests/test_sr_param.py
 
 ## musso.sidecar (`src/musso/sidecar.py`)
 
@@ -62,7 +67,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.synth (`src/musso/synth.py`)
 
 - Public symbols: LfsrState, SynthState, apply_lp, bitcrush, create_lfsr, exp_decay, integrated_phase, js_round, lp_alpha, midi_hz, pulse, tri4, wow, wow_at_samples
-- Tests: tests/test_lfsr.py, tests/test_synth_primitives.py, tests/test_synth_state.py, tests/test_wow_phase.py
+- Tests: tests/test_lfsr.py, tests/test_sr_param.py, tests/test_synth_primitives.py, tests/test_synth_state.py, tests/test_wow_phase.py
 
 ## musso.transcription (`src/musso/transcription.py`)
 

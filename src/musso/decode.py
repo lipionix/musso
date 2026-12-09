@@ -51,6 +51,7 @@ from musso.cache import (
     save_decode_index,
     upsert_decode_entry,
 )
+from musso.constants import SAMPLE_RATE
 
 __all__ = [
     "MIN_DURATION_S",
@@ -67,7 +68,6 @@ __all__ = [
     "resolve_cache_dir",
 ]
 
-SAMPLE_RATE = 22050
 SILENCE_RMS_DBFS = -60.0
 MIN_DURATION_S = 6.0
 PEAK_BUCKET_SAMPLES = SAMPLE_RATE * 20 // 1000  # 441 samples = 20 ms
