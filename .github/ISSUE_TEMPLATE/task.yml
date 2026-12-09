@@ -1,6 +1,5 @@
 name: Task
 description: Agent-ready task with testable acceptance criteria
-labels: [agent-ready]
 body:
   - type: textarea
     id: depends
