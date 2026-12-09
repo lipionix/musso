@@ -1,0 +1,120 @@
+{
+  "bassline": [
+    {
+      "confidence": 1.0,
+      "duration": 1.5,
+      "midi": 45,
+      "start": 0.5
+    },
+    {
+      "confidence": 1.0,
+      "duration": 1.0,
+      "midi": 41,
+      "start": 3.0
+    },
+    {
+      "confidence": 1.0,
+      "duration": 1.0,
+      "midi": 43,
+      "start": 7.5
+    }
+  ],
+  "density_target": 0.5,
+  "gains": {
+    "bass": 0.8,
+    "common_db": 0.0,
+    "hiss": 1.0,
+    "lead": 0.4,
+    "pad": 1.2,
+    "trim_db": 0.0
+  },
+  "key": {
+    "mode": "minor",
+    "tonic_pc": 9
+  },
+  "lead_darkness": 0.6,
+  "loop_repeats": 1,
+  "melody": [
+    {
+      "confidence": 1.0,
+      "duration": 0.5,
+      "midi": 69,
+      "start": 0.0
+    },
+    {
+      "confidence": 1.0,
+      "duration": 0.5,
+      "midi": 72,
+      "start": 1.0
+    },
+    {
+      "confidence": 1.0,
+      "duration": 0.5,
+      "midi": 74,
+      "start": 2.5
+    },
+    {
+      "confidence": 1.0,
+      "duration": 0.5,
+      "midi": 76,
+      "start": 4.0
+    },
+    {
+      "confidence": 1.0,
+      "duration": 0.5,
+      "midi": 72,
+      "start": 6.0
+    },
+    {
+      "confidence": 1.0,
+      "duration": 0.5,
+      "midi": 79,
+      "start": 7.9
+    }
+  ],
+  "name": "s11-calibration-fixture",
+  "pcm_hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "register_centre": 69.0,
+  "segment": {
+    "edge": false,
+    "end_s": 8.0,
+    "rank": 0,
+    "start_s": 0.0
+  },
+  "slots": [
+    {
+      "dur_bars": 1,
+      "extensions": [],
+      "quality": "minor",
+      "root_pc": 9,
+      "start_bar": 0
+    },
+    {
+      "dur_bars": 1,
+      "extensions": [],
+      "quality": "major",
+      "root_pc": 5,
+      "start_bar": 1
+    },
+    {
+      "dur_bars": 1,
+      "extensions": [],
+      "quality": "major",
+      "root_pc": 0,
+      "start_bar": 2
+    },
+    {
+      "dur_bars": 1,
+      "extensions": [],
+      "quality": "major",
+      "root_pc": 3,
+      "start_bar": 3
+    }
+  ],
+  "sr": 22050,
+  "tempo": {
+    "bar_phase_s": 0.0,
+    "tempo_bpm": 120.0,
+    "unit_bars": 4
+  }
+}
