@@ -575,7 +575,7 @@ def plan_track(
     sidecar: "Sidecar",
     melody: ProcessedLine | None = None,
     *,
-    sr: int = DEFAULT_SR,
+    sr: int = SAMPLE_RATE,
 ) -> SegmentSchedule:
     """Plan one track's loop schedule from its sidecar (R1, #42).
 

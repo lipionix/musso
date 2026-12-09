@@ -5,6 +5,7 @@ from collections.abc import Sequence
 
 import pytest
 
+from musso.constants import SAMPLE_RATE
 from musso.schedule import Gains, derive_seed, plan_track
 from musso.sidecar import Segment, Sidecar, Tonic, TonicCandidate
 from musso.transcription import NoteEvent, ProcessedLine
@@ -233,6 +234,10 @@ def test_plan_is_pure_and_does_not_mutate_sidecar() -> None:
     before = sidecar.to_dict()
     plan_track(sidecar, _phrase())
     assert sidecar.to_dict() == before
+
+
+def test_plan_track_default_sr_is_sample_rate() -> None:
+    assert plan_track(_sidecar()).sr == SAMPLE_RATE
 
 
 def test_missing_inputs_raise_field_path_errors() -> None:
