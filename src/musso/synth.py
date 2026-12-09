@@ -47,6 +47,66 @@ def bitcrush(x: ArrayLike, bits: int) -> F64:
     return js_round(np.clip(np.asarray(x, dtype=np.float64), -1.0, 1.0) * s) / s
 
 
+# Frozen wow recipe (DESIGN Synth, issue #33): two sinusoids, 2 and 9 whole
+# cycles per 8 s period, so wow and its integral are periodic with period 8 s.
+WOW_DEPTH_1 = 0.0045
+WOW_HZ_1 = 0.25
+WOW_DEPTH_2 = 0.0018
+WOW_HZ_2 = 1.125
+WOW_PERIOD_S = 8.0
+
+
+def wow(t: ArrayLike) -> F64:
+    """Tape wow factor at time(s) ``t`` in seconds (DESIGN Synth, verbatim):
+    ``1 + 0.0045·sin(2π·0.25t) + 0.0018·sin(2π·1.125t)``."""
+    tt = np.asarray(t, dtype=np.float64)
+    return (
+        1.0
+        + WOW_DEPTH_1 * np.sin(2.0 * np.pi * WOW_HZ_1 * tt)
+        + WOW_DEPTH_2 * np.sin(2.0 * np.pi * WOW_HZ_2 * tt)
+    )
+
+
+def wow_at_samples(n: ArrayLike, sr: float) -> F64:
+    """Wow at absolute sample indices ``n``: ``wow(n / sr)`` (issue #33)."""
+    if sr <= 0:
+        raise ValueError(f"sr must be positive, got {sr!r}")
+    return wow(np.asarray(n, dtype=np.float64) / sr)
+
+
+def _sin_prefix(n: F64, freq: float, sr: float) -> F64:
+    """``sum_{i=0}^{n-1} sin(2π·freq·i/sr)`` in closed form (geometric series)."""
+    half = np.pi * freq / sr  # θ / 2, θ = 2π·freq/sr
+    return np.sin(n * half) * np.sin((n - 1.0) * half) / np.sin(half)
+
+
+def integrated_phase(
+    n: ArrayLike, hz: float, sr: float, *, phase0: float = 0.0, start: int = 0
+) -> F64:
+    """Voice phase in cycles at absolute sample indices ``n`` (issue #33):
+    ``phase0 + sum_{i=start}^{n-1} hz·wow(i/sr)/sr`` — the cumsum definition,
+    evaluated in float64 in closed form per absolute index (the sine sums
+    telescope), so each sample's phase is independent of render slicing:
+    whole and split renders agree bit-for-bit. At ``n == start`` the phase
+    is exactly ``phase0``; over any whole 8 s wow period the advance is
+    exactly ``hz·8`` cycles. ``hz`` is one voice's (constant) frequency.
+    """
+    if sr <= 0:
+        raise ValueError(f"sr must be positive, got {sr!r}")
+    if start < 0:
+        raise ValueError(f"start must be >= 0, got {start!r}")
+    idx = np.asarray(n, dtype=np.float64)
+    if np.any(idx < 0):
+        raise ValueError("sample indices must be >= 0")
+    start_f = np.asarray(float(start), dtype=np.float64)
+    samples = (
+        (idx - start_f)
+        + WOW_DEPTH_1 * (_sin_prefix(idx, WOW_HZ_1, sr) - _sin_prefix(start_f, WOW_HZ_1, sr))
+        + WOW_DEPTH_2 * (_sin_prefix(idx, WOW_HZ_2, sr) - _sin_prefix(start_f, WOW_HZ_2, sr))
+    )
+    return phase0 + hz * samples / sr
+
+
 @dataclass
 class LfsrState:
     """Stateful sequential LFSR (DESIGN Synth; issue #31).
@@ -176,3 +236,18 @@ class SynthState:
         y, zi = apply_lp(x, fc, sr, self.lp_zi[bus])
         self.lp_zi[bus] = zi
         return y
+
+    def wow_phase(
+        self, hz: float, sr: float, count: int, phase0: float = 0.0, start: int | None = None
+    ) -> F64:
+        """Phases for the next ``count`` samples from the wow clock (issue #33):
+        ``integrated_phase(t_samples .. t_samples+count-1, hz, sr, ...)`` with
+        anchor ``start`` defaulting to ``t_samples``. Pure read — advancing
+        ``t_samples`` between blocks (by ``count``) keeps split renders
+        bit-identical to whole renders; ``reset()`` rewinds the clock to 0.
+        """
+        if count < 0:
+            raise ValueError(f"count must be >= 0, got {count!r}")
+        anchor = self.t_samples if start is None else start
+        idx = self.t_samples + np.arange(count)
+        return integrated_phase(idx, hz, sr, phase0=phase0, start=anchor)
