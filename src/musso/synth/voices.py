@@ -357,22 +357,23 @@ def render_lead(
         span = _span_samples(note.duration + LEAD_SPAN_EXTRA_S, sr)
         seg_lo, seg_hi = _window_overlap(onset, span, win_lo, win_hi)
         count = seg_hi - seg_lo
-        if count <= 0:
-            continue
-        t = (np.arange(seg_lo, seg_hi, dtype=np.float64) - onset) / sr
-        phase = _note_phases(
-            state,
-            seg_lo,
-            count,
-            float(midi_hz(note.midi)),
-            origin_clock=origin_clock,
-            anchor_sample=onset,
-        )
-        tau = max(LEAD_DECAY_TAU_MIN_S, note.duration * LEAD_DECAY_DUR_FRAC)
-        env = _gated_envelope(t, note.duration, LEAD_ATTACK_S, tau, LEAD_RELEASE_TAU_S)
-        raw[seg_lo - win_lo : seg_hi - win_lo] += (
-            pulse(phase, LEAD_PULSE_DUTY) * LEAD_PULSE_GAIN + tri4(phase) * LEAD_TRI_GAIN
-        ) * env
+        if count > 0:
+            t = (np.arange(seg_lo, seg_hi, dtype=np.float64) - onset) / sr
+            phase = _note_phases(
+                state,
+                seg_lo,
+                count,
+                float(midi_hz(note.midi)),
+                origin_clock=origin_clock,
+                anchor_sample=onset,
+            )
+            tau = max(LEAD_DECAY_TAU_MIN_S, note.duration * LEAD_DECAY_DUR_FRAC)
+            env = _gated_envelope(t, note.duration, LEAD_ATTACK_S, tau, LEAD_RELEASE_TAU_S)
+            raw[seg_lo - win_lo : seg_hi - win_lo] += (
+                pulse(phase, LEAD_PULSE_DUTY) * LEAD_PULSE_GAIN + tri4(phase) * LEAD_TRI_GAIN
+            ) * env
+        # Echo is independent of the main segment: it can extend into a
+        # window the note's own span no longer reaches.
         if echo_delay_s is not None:
             echo_onset = onset + _span_samples(echo_delay_s, sr)
             echo_lo, echo_hi = _window_overlap(echo_onset, span, win_lo, win_hi)
