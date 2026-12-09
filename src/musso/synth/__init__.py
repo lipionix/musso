@@ -1,10 +1,10 @@
-"""Synth package (S1-S7): primitives, voices, range render + seam.
+"""Synth package (S1-S7, R2): primitives, voices, range render + seam + single-track render.
 
 Re-export shim: every public ``musso.synth`` name from the pre-package
 module stays importable here so existing imports in preview/tests keep
 working untouched until preview is deleted by R1-R4 (issue #35 plan note),
-plus the S5 voice API from :mod:`musso.synth.voices` and the S6 range
-render / S7 seam from :mod:`musso.synth.render`.
+plus the S5 voice API from :mod:`musso.synth.voices`, the S6 range
+render / S7 seam / R2 ``render_track`` from :mod:`musso.synth.render`.
 """
 
 from musso.synth.primitives import (
@@ -35,6 +35,9 @@ from musso.synth.primitives import (
 )
 from musso.synth.render import (
     FINALIZE_BITS,
+    GR_MAX_DB,
+    HISS_REL_RMS_DB,
+    HOOK_SKETCH_LABEL,
     SEAM_BAND_HI_HZ,
     SEAM_BAND_LO_HZ,
     SEAM_INTERNAL_PERCENTILE,
@@ -43,11 +46,15 @@ from musso.synth.render import (
     SEAM_MAX_SECOND_DIFF_FS,
     SEAM_WRAP_HALF_S,
     SEAM_XF_S,
+    TARGET_I_LUFS,
+    TRUE_PEAK_CEILING_DBTP,
+    RenderedTrack,
     SeamMetrics,
     apply_seam,
     finalize,
     render_loop,
     render_range,
+    render_track,
     seam_metrics,
 )
 from musso.synth.voices import (
@@ -114,7 +121,10 @@ __all__ = [
     "BELL_TRI_GAIN",
     "F64",
     "FINALIZE_BITS",
+    "GR_MAX_DB",
     "HISS_CLOCK_HZ",
+    "HISS_REL_RMS_DB",
+    "HOOK_SKETCH_LABEL",
     "HISS_GAIN",
     "HISS_LP_HZ",
     "LEAD_ATTACK_S",
@@ -150,6 +160,9 @@ __all__ = [
     "SEAM_MAX_SECOND_DIFF_FS",
     "SEAM_WRAP_HALF_S",
     "SEAM_XF_S",
+    "TARGET_I_LUFS",
+    "TRUE_PEAK_CEILING_DBTP",
+    "RenderedTrack",
     "SeamMetrics",
     "WOW_DEPTH_1",
     "WOW_DEPTH_2",
@@ -177,6 +190,7 @@ __all__ = [
     "render_loop",
     "render_pad",
     "render_range",
+    "render_track",
     "seam_metrics",
     "tri4",
     "wow",
