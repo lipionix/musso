@@ -471,6 +471,7 @@ def render_bell(
     total_samples: int,
     gain: float = 1.0,
     start_sample: int = 0,
+    amps: Sequence[float] | None = None,
 ) -> F64:
     """Ambient bell (synth-spec Bells): ``tri4*0.7 + pulse(0.125)*0.2``,
     attack 15 ms, tau 0.42, span 1.8 s, tri-only echo +0.45 s *0.28,
@@ -479,12 +480,29 @@ def render_bell(
 
     musso-cleanup: the echo restarts the bell envelope at +0.45 s and is
     truncated at the note's 1.8 s span. ``start_sample`` windows the
-    block as in :func:`render_lead`.
+    block as in :func:`render_lead`. Additive R3 parameter (issue
+    #45): ``amps`` gives a per-note amplitude aligned with ``notes``
+    as passed (before the internal sort); each bell and its echo are
+    scaled by it. ``amps=None`` (the default) scales every note by
+    exactly 1.0, reproducing the pre-#45 render bit-identically.
     """
     gain = _check_gain(gain)
     total_samples = _check_total(total_samples)
     start_sample = _check_start_sample(start_sample)
     ordered = _check_notes(notes)
+    if amps is None:
+        note_amps = [1.0] * len(ordered)
+    else:
+        amp_values = list(amps)
+        if len(amp_values) != len(notes):
+            raise ValueError(
+                f"amps: expected {len(notes)} values (one per note), got {len(amp_values)}"
+            )
+        for i, amp in enumerate(amp_values):
+            if isinstance(amp, bool) or not math.isfinite(amp) or amp < 0.0:  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError(f"amps[{i}]: must be a finite number >= 0, got {amp!r}")
+        order = sorted(range(len(notes)), key=lambda i: (notes[i].start, notes[i].midi))
+        note_amps = [float(amp_values[i]) for i in order]
     sr = float(state.sr)
     origin_clock = state.t_samples - start_sample
     win_lo, win_hi = start_sample, start_sample + total_samples
@@ -507,8 +525,10 @@ def render_bell(
         )
         env = _attack_decay(t, BELL_ATTACK_S, BELL_TAU_S)
         raw[seg_lo - win_lo : seg_hi - win_lo] += (
-            tri4(phase) * BELL_TRI_GAIN + pulse(phase, BELL_PULSE_DUTY) * BELL_PULSE_GAIN
-        ) * env
+            (tri4(phase) * BELL_TRI_GAIN + pulse(phase, BELL_PULSE_DUTY) * BELL_PULSE_GAIN)
+            * env
+            * note_amps[idx]
+        )
         next_ioi = ordered[idx + 1].start - note.start if idx + 1 < len(ordered) else None
         if _bell_echo_allowed(next_ioi):
             echo_onset = onset + _span_samples(BELL_ECHO_DELAY_S, sr)
@@ -528,7 +548,7 @@ def render_bell(
                 )
                 echo_env = _attack_decay(echo_t, BELL_ATTACK_S, BELL_TAU_S)
                 raw[echo_lo - win_lo : echo_hi - win_lo] += (
-                    tri4(echo_phase) * BELL_ECHO_GAIN * echo_env
+                    tri4(echo_phase) * BELL_ECHO_GAIN * echo_env * note_amps[idx]
                 )
     return state.lp("bell", raw, BELL_LP_HZ) * BELL_LP_GAIN * gain
 
