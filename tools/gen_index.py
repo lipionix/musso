@@ -6,6 +6,7 @@ symbol or read the section banners instead).
 """
 
 import ast
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,17 +23,42 @@ def public_symbols(path: Path) -> list[str]:
         if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef)
         and not node.name.startswith("_")
     ]
+    if path.name == "__init__.py":
+        # Package shim: re-exported imports are the public symbols.
+        names += [
+            alias.asname or alias.name
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+            if not (alias.asname or alias.name).startswith("_")
+        ]
     return sorted(names)
 
 
-def owning_tests(module: str) -> list[str]:
+def owning_tests(module: str, symbols: list[str]) -> list[str]:
     hits = []
+    parent = module.rsplit(".", 1)[0] if "." in module else ""
     for pattern in TEST_GLOBS:
         for test in sorted(ROOT.glob(pattern)):
             text = test.read_text()
             if f"musso.{module}" in text or f"musso import {module}" in text:
                 hits.append(str(test.relative_to(ROOT)))
+            elif (
+                parent
+                and f"musso.{parent}" in text
+                and any(re.search(rf"\b{re.escape(sym)}\b", text) for sym in symbols)
+            ):
+                # Submodule symbols exercised via the parent package shim
+                # (e.g. musso.synth.primitives through musso.synth).
+                hits.append(str(test.relative_to(ROOT)))
     return hits
+
+
+def module_name(path: Path) -> str:
+    rel = path.relative_to(SRC)
+    if path.name == "__init__.py":
+        return ".".join(rel.parent.parts) if rel.parent != Path(".") else "__init__"
+    return ".".join(rel.with_suffix("").parts)
 
 
 def main() -> None:
@@ -44,11 +70,12 @@ def main() -> None:
         "grep the symbol, or read the section banners in large modules).",
         "",
     ]
-    for module_path in sorted(SRC.glob("*.py")):
-        module = module_path.stem
+    for module_path in sorted(SRC.rglob("*.py")):
+        module = module_name(module_path)
         symbols = public_symbols(module_path)
-        tests = owning_tests(module)
-        lines.append(f"## musso.{module} (`src/musso/{module_path.name}`)")
+        tests = owning_tests(module, symbols)
+        rel_path = module_path.relative_to(ROOT).as_posix()
+        lines.append(f"## musso.{module} (`{rel_path}`)")
         lines.append("")
         lines.append(f"- Public symbols: {', '.join(symbols) if symbols else '— (stub)'}")
         lines.append(f"- Tests: {', '.join(tests) if tests else '—'}")

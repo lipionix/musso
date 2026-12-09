@@ -64,10 +64,20 @@ grep the symbol, or read the section banners in large modules).
 - Public symbols: Segment, Sidecar, SidecarValidationError, Tonic, TonicCandidate, append_segment, load, load_for_hash, load_or_discard, save, sidecar_path, validate
 - Tests: tests/test_analysis_candidates.py, tests/test_analysis_coarse.py, tests/test_analysis_tonic.py, tests/test_confidence.py, tests/test_grid.py, tests/test_segment_stats.py, tests/test_sidecar.py, tests/test_tempo.py, tests/test_tempo_refine.py
 
-## musso.synth (`src/musso/synth.py`)
+## musso.synth (`src/musso/synth/__init__.py`)
+
+- Public symbols: BELL_LP_HZ, F64, HISS_LP_HZ, LP_BUSES, LfsrState, PAD_LP_HZ, SynthState, WOW_DEPTH_1, WOW_DEPTH_2, WOW_HZ_1, WOW_HZ_2, WOW_PERIOD_S, apply_lp, bitcrush, create_lfsr, exp_decay, integrated_phase, js_round, lp_alpha, midi_hz, pulse, tri4, wow, wow_at_samples
+- Tests: tests/test_lfsr.py, tests/test_sr_param.py, tests/test_synth_primitives.py, tests/test_synth_state.py, tests/test_wow_phase.py
+
+## musso.synth.primitives (`src/musso/synth/primitives.py`)
 
 - Public symbols: LfsrState, SynthState, apply_lp, bitcrush, create_lfsr, exp_decay, integrated_phase, js_round, lp_alpha, midi_hz, pulse, tri4, wow, wow_at_samples
 - Tests: tests/test_lfsr.py, tests/test_sr_param.py, tests/test_synth_primitives.py, tests/test_synth_state.py, tests/test_wow_phase.py
+
+## musso.synth.render (`src/musso/synth/render.py`)
+
+- Public symbols: — (stub)
+- Tests: —
 
 ## musso.transcription (`src/musso/transcription.py`)
 
