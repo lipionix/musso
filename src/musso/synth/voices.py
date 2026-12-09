@@ -1,0 +1,485 @@
+"""S5 voices (issue #35): pad, VINYL lead, bass, bells, hiss bus.
+
+Every recipe constant carries its DESIGN.md provenance: ``synth-spec
+<section>`` for frozen Synth-section values, ``musso-cleanup:`` where
+DESIGN leaves a choice unpinned and this module pins it (the choice is
+named at the constant/helper, never silent):
+
+- lead pulse ``duty`` is not numeric in DESIGN Hook lead; ``0.25`` reuses
+  the Pad pulse duty, and LP ``dutyIdx`` is read as that duty (no duty
+  table exists in DESIGN/repo);
+- lead echo ``step`` = median IOI of the input notes (DESIGN names
+  "+1.5 steps" without defining a step; echo IOI gating stays unpinned
+  ``TBD:P0.8`` in DESIGN, so no gating is applied to the lead echo);
+- bass envelope reuses the lead gated shape (DESIGN pins no bass
+  envelope) and bass LP is stateless per call (``SynthState`` has no
+  bass bus in the frozen ``LP_BUSES``);
+- bell echo suppression keys on IOI to the *next* onset and the echo
+  restarts the bell envelope at its delay (DESIGN pins delay/gain only);
+- hiss seed derivation is pinned here (DESIGN: exact derivation
+  ``TBD:S2``): ``splitmix64(SEED_NS, schedule_seed)`` via schedule's
+  frozen NS/step -- never a shared-fixed seed across tracks.
+
+Voices render isolated blocks into float64 arrays. ``SynthState.t_samples``
+is the caller's render clock: voices read it (wow phase anchor) but never
+advance it -- S6 threads it between blocks. LP ``zi`` (pad/lead/bell/
+hiss), the hiss LFSR and pad phases live in the state and carry across
+calls. Outputs are pre-crush; bitcrush stays S6/render's job.
+"""
+
+import math
+from collections.abc import Sequence
+
+import numpy as np
+from numpy.typing import NDArray
+
+from musso.schedule import SEED_NS, splitmix64
+from musso.synth.primitives import (
+    BELL_LP_HZ,
+    HISS_LP_HZ,
+    PAD_LP_HZ,
+    SynthState,
+    apply_lp,
+    exp_decay,
+    integrated_phase,
+    midi_hz,
+    pulse,
+    tri4,
+    wow_at_samples,
+)
+from musso.transcription import NoteEvent
+
+F64 = NDArray[np.float64]
+
+# --- Pad (synth-spec Pad) ---------------------------------------------------
+PAD_TRI_GAIN = 0.65  # synth-spec Pad: tri4*0.65
+PAD_PULSE_GAIN = 0.14  # synth-spec Pad: pulse(0.25)*0.14, skipped on root
+PAD_PULSE_DUTY = 0.25  # synth-spec Pad: pulse(0.25)
+PAD_LP_GAIN = 0.78  # synth-spec Pad: LP 780 Hz *0.78 (780 = PAD_LP_HZ, primitives)
+PAD_MORPH_S = 1.0  # synth-spec Pad: crossfade the last 1.0 s, cos/sin weights
+PAD_PHASE_WEIGHT_MIN = 0.001  # synth-spec Pad: phases advance only while weight >0.001
+
+# --- Hook lead / VINYL recipe (synth-spec Hook lead) ------------------------
+LEAD_PULSE_GAIN = 0.56  # synth-spec Hook lead: pulse(duty)*0.56
+LEAD_TRI_GAIN = 0.22  # synth-spec Hook lead: tri4*0.22
+LEAD_PULSE_DUTY = 0.25  # musso-cleanup: duty unpinned in DESIGN; Pad duty reused
+LEAD_ATTACK_S = 0.008  # synth-spec Hook lead: attack 8 ms
+LEAD_DECAY_TAU_MIN_S = 0.22  # synth-spec Hook lead: tau = max(0.22, dur*0.85)
+LEAD_DECAY_DUR_FRAC = 0.85  # synth-spec Hook lead: dur*0.85
+LEAD_RELEASE_TAU_S = 0.075  # synth-spec Hook lead: release tau 0.075
+LEAD_SPAN_EXTRA_S = 0.25  # synth-spec Hook lead: span dur+0.25 s
+LEAD_LP_BASE_HZ = 2200.0  # synth-spec Hook lead: LP (2200 - 300*dutyIdx)
+LEAD_LP_PER_DUTY_HZ = 300.0  # synth-spec Hook lead: 300*dutyIdx (dutyIdx==duty, musso-cleanup)
+LEAD_LP_GAIN = 0.6  # synth-spec Hook lead: *(0.6) in the frozen table
+LEAD_ECHO_GAIN = 0.16  # synth-spec Hook lead: echo pulse-only *0.16
+LEAD_ECHO_TAU_S = 0.14  # synth-spec Hook lead: echo tau 0.14
+LEAD_ECHO_STEP_FACTOR = (
+    1.5  # synth-spec Hook lead: echo +1.5 steps (step = median IOI, musso-cleanup)
+)
+# Lead darkness (synth-spec Lead darkness): schedule field narrowed by S5.
+LEAD_DARKNESS_MIN = 0.3  # synth-spec Lead darkness: field in [0.3..1.0]
+LEAD_DARKNESS_MAX = 1.0  # synth-spec Lead darkness: field in [0.3..1.0]
+LEAD_DARKNESS_DEFAULT = 0.6  # synth-spec Lead darkness: default 0.6 (schedule.lead_darkness, #29)
+
+# --- Bass (synth-spec Bass; vinyl bass under the pad) -----------------------
+BASS_TRI_GAIN = 0.65  # synth-spec Bass: tri4*0.65
+BASS_HARM_GAIN = 0.16  # synth-spec Bass: tri4(1.5f)*0.16
+BASS_HARM_MULT = 1.5  # synth-spec Bass: 1.5f harmonic
+BASS_LP_HZ = 440.0  # synth-spec Bass: LP 440 Hz (no LP gain pinned -> x1.0)
+
+# --- Bells, generic/L1 tier only (synth-spec Bells) -------------------------
+BELL_TRI_GAIN = 0.7  # synth-spec Bells: tri4*0.7
+BELL_PULSE_GAIN = 0.2  # synth-spec Bells: pulse(0.125)*0.2
+BELL_PULSE_DUTY = 0.125  # synth-spec Bells: pulse(0.125)
+BELL_ATTACK_S = 0.015  # synth-spec Bells: attack 15 ms
+BELL_TAU_S = 0.42  # synth-spec Bells: tau 0.42
+BELL_SPAN_S = 1.8  # synth-spec Bells: span 1.8 s
+BELL_ECHO_DELAY_S = 0.45  # synth-spec Bells: echo +0.45 s
+BELL_ECHO_GAIN = 0.28  # synth-spec Bells: echo tri-only *0.28
+BELL_LP_GAIN = 0.65  # synth-spec Bells: LP 1800 Hz *0.65 (1800 = BELL_LP_HZ, primitives)
+BELL_ECHO_MIN_IOI_S = 0.9  # synth-spec Bells: echo suppressed when IOI <0.9 s
+
+# --- Hiss bus (synth-spec Hiss) ---------------------------------------------
+HISS_CLOCK_HZ = 7500.0  # synth-spec Hiss: LFSR15 clocked 7500 Hz (mode 15 in SynthState)
+HISS_GAIN = 0.025  # synth-spec Hiss: LP 2400 *0.025 (2400 = HISS_LP_HZ, primitives)
+
+
+def _check_gain(gain: float) -> float:
+    if isinstance(gain, bool) or not math.isfinite(gain) or gain < 0.0:
+        raise ValueError(f"gain: must be a finite number >= 0, got {gain!r}")
+    return float(gain)
+
+
+def _check_notes(notes: Sequence[NoteEvent]) -> list[NoteEvent]:
+    out: list[NoteEvent] = []
+    for i, n in enumerate(notes):
+        for field_name, value in (("start", n.start), ("duration", n.duration)):
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"notes[{i}].{field_name}: must be finite and >= 0, got {value!r}")
+        if isinstance(n.midi, bool) or not isinstance(n.midi, int) or not 0 <= n.midi <= 127:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueError(f"notes[{i}].midi: must be an int in [0, 127], got {n.midi!r}")
+        out.append(n)
+    return sorted(out, key=lambda n: (n.start, n.midi))
+
+
+def _check_darkness(darkness: float) -> float:
+    if (
+        isinstance(darkness, bool)
+        or not math.isfinite(darkness)
+        or not LEAD_DARKNESS_MIN <= darkness <= LEAD_DARKNESS_MAX
+    ):
+        raise ValueError(
+            f"darkness: must be in [{LEAD_DARKNESS_MIN}, {LEAD_DARKNESS_MAX}], got {darkness!r}"
+        )
+    return float(darkness)
+
+
+def _check_total(total_samples: int) -> int:
+    if isinstance(total_samples, bool) or not isinstance(total_samples, int) or total_samples < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueError(f"total_samples: must be an int >= 0, got {total_samples!r}")
+    return total_samples
+
+
+def _attack_decay(t: F64, attack_s: float, tau_s: float) -> F64:
+    """Linear attack ramp then exponential decay from the attack point."""
+    attack = np.clip(t / attack_s, 0.0, 1.0)
+    return attack * exp_decay(np.maximum(t - attack_s, 0.0), tau_s)
+
+
+def _gated_envelope(
+    t: F64, dur_s: float, attack_s: float, tau_decay: float, release_tau: float
+) -> F64:
+    """Attack + gated decay while the note is on; release tail after ``dur_s``.
+
+    musso-cleanup: release is continuous from the envelope value at
+    ``dur_s`` (DESIGN pins the release tau, not the boundary rule; a
+    discontinuous restart would click).
+    """
+    during = _attack_decay(t, attack_s, tau_decay)
+    at_dur = min(dur_s / attack_s, 1.0) * math.exp(-max(dur_s - attack_s, 0.0) / tau_decay)
+    after = at_dur * exp_decay(np.maximum(t - dur_s, 0.0), release_tau)
+    return np.where(t <= dur_s, during, after)
+
+
+def _note_phases(
+    state: SynthState, start_s: float, count: int, hz: float, *, anchor_s: float | None = None
+) -> F64:
+    """Cumsum-equivalent phases (closed form, primitives) from note onset.
+
+    musso-cleanup: cumsum phase for all voices (DESIGN Primitives). The
+    wow integral is anchored at absolute sample ``anchor_s`` (default the
+    note's own onset) so a delayed echo continues the note's phase.
+    """
+    sr = float(state.sr)
+    abs_start = state.t_samples + int(round(start_s * sr))
+    anchor = abs_start if anchor_s is None else state.t_samples + int(round(anchor_s * sr))
+    return integrated_phase(abs_start + np.arange(count), hz, sr, phase0=0.0, start=anchor)
+
+
+def _span_samples(seconds: float, sr: float) -> int:
+    return int(round(seconds * sr))
+
+
+# --- Pad --------------------------------------------------------------------
+
+
+def render_pad(
+    state: SynthState,
+    chords: Sequence[Sequence[int]],
+    *,
+    slot_samples: int,
+    gain: float = 1.0,
+) -> F64:
+    """Pad for ``chords`` (root first per chord), one slot each.
+
+    Raw voice per note: ``tri4*0.65 + pulse(0.25)*0.14`` with the pulse
+    skipped on the root, averaged over the chord's notes (synth-spec
+    Pad), then LP 780 Hz *0.78 via ``state.lp("pad", ...)``. The last
+    1.0 s of each slot preceding a next chord morphs with cos/sin
+    weights; per source, phases (``state.pad_phases``, keyed by MIDI)
+    advance only while that source's weight exceeds 0.001. Phase
+    increments are wow-modulated cumsum steps (musso-cleanup: cumsum
+    phase, DESIGN Primitives). ``gain`` is the schedule pad gain.
+    """
+    gain = _check_gain(gain)
+    if isinstance(slot_samples, bool) or not isinstance(slot_samples, int) or slot_samples <= 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueError(f"slot_samples: must be a positive int, got {slot_samples!r}")
+    if not chords:
+        raise ValueError("chords: must be non-empty")
+    checked: list[tuple[int, ...]] = []
+    for ci, chord in enumerate(chords):
+        if not chord:
+            raise ValueError(f"chords[{ci}]: must be non-empty")
+        for mi, midi in enumerate(chord):
+            if isinstance(midi, bool) or not isinstance(midi, int) or not 0 <= midi <= 127:  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError(f"chords[{ci}][{mi}]: must be an int in [0, 127], got {midi!r}")
+        if len(set(chord)) != len(chord):
+            raise ValueError(f"chords[{ci}]: duplicate MIDI notes")
+        checked.append(tuple(chord))
+
+    sr = float(state.sr)
+    morph = min(_span_samples(PAD_MORPH_S, sr), slot_samples)
+    total = slot_samples * len(checked)
+    raw = np.zeros(total, dtype=np.float64)
+    phases: dict[int, float] = dict(state.pad_phases)
+
+    def trajectory(
+        midi: int, active: NDArray[np.bool_], offset: int, count: int
+    ) -> tuple[F64, float]:
+        phase0 = phases.get(midi, 0.0)
+        wow = wow_at_samples(state.t_samples + offset + np.arange(count), sr)
+        # musso-cleanup: cumsum phase; advance only on active samples.
+        active_inc = np.where(active, float(midi_hz(midi)) * wow / sr, 0.0)
+        return phase0 + (np.cumsum(active_inc) - active_inc), phase0 + float(np.sum(active_inc))
+
+    def add_source(
+        chord: tuple[int, ...],
+        weights: F64,
+        offset: int,
+        shared: dict[int, tuple[F64, float]] | None = None,
+    ) -> None:
+        seg = raw[offset : offset + weights.size]
+        for voice_idx, midi in enumerate(chord):
+            if shared is not None:
+                phase = shared[midi][0]
+            else:
+                phase, phases[midi] = trajectory(
+                    midi, weights > PAD_PHASE_WEIGHT_MIN, offset, weights.size
+                )
+            voice = tri4(phase) * PAD_TRI_GAIN
+            if voice_idx > 0:  # pulse skipped on the root (synth-spec Pad)
+                voice = voice + pulse(phase, PAD_PULSE_DUTY) * PAD_PULSE_GAIN
+            seg += weights * voice / float(len(chord))  # averaged over notes (synth-spec Pad)
+
+    for slot_idx, chord in enumerate(checked):
+        base = slot_idx * slot_samples
+        has_next = slot_idx + 1 < len(checked)
+        morph_n = morph if has_next else 0
+        main_n = slot_samples - morph_n
+        if main_n > 0:
+            add_source(chord, np.ones(main_n, dtype=np.float64), base)
+        if morph_n > 0:
+            nxt = checked[slot_idx + 1]
+            # musso-cleanup: weights sampled at segment midpoints. A MIDI
+            # present in both chords shares one morph trajectory (active
+            # while either source's weight clears the floor) so its phase
+            # never double-advances; disjoint midis follow their source.
+            progress = (np.arange(morph_n, dtype=np.float64) + 0.5) / morph_n
+            w_old = np.cos(0.5 * np.pi * progress)
+            w_new = np.sin(0.5 * np.pi * progress)
+            shared: dict[int, tuple[F64, float]] = {}
+            for midi in dict.fromkeys((*chord, *nxt)):
+                masks: list[NDArray[np.bool_]] = []
+                if midi in chord:
+                    masks.append(w_old > PAD_PHASE_WEIGHT_MIN)
+                if midi in nxt:
+                    masks.append(w_new > PAD_PHASE_WEIGHT_MIN)
+                active: NDArray[np.bool_] = masks[0] if len(masks) == 1 else (masks[0] | masks[1])
+                shared[midi] = trajectory(midi, active, base + main_n, morph_n)
+            add_source(chord, w_old, base + main_n, shared)
+            add_source(nxt, w_new, base + main_n, shared)
+            for midi, (_phase, end_phase) in shared.items():
+                phases[midi] = end_phase
+
+    state.pad_phases = phases
+    return state.lp("pad", raw, PAD_LP_HZ) * PAD_LP_GAIN * gain
+
+
+# --- Lead (hook melody voices only; bells never carry the hook) ---------
+
+
+def render_lead(
+    state: SynthState,
+    notes: Sequence[NoteEvent],
+    *,
+    total_samples: int,
+    darkness: float = LEAD_DARKNESS_DEFAULT,
+    gain: float = 1.0,
+) -> F64:
+    """VINYL lead (synth-spec Hook lead): ``pulse(duty)*0.56 + tri4*0.22``,
+    attack 8 ms, gated decay ``tau = max(0.22, dur*0.85)``, release tau
+    0.075, span ``dur+0.25`` s, pulse-only echo ``+1.5 steps`` *0.16 with
+    tau 0.14, through LP ``(2200-300*duty)*darkness`` at *0.6 (no drums).
+
+    ``darkness`` is ``schedule.lead_darkness`` narrowed to [0.3..1.0]
+    (synth-spec Lead darkness). musso-cleanup: echo step = median IOI of
+    ``notes`` (no echo with fewer than 2 distinct onsets) and the echo
+    restarts an attack/decay envelope at its onset over the note span.
+    """
+    darkness = _check_darkness(darkness)
+    gain = _check_gain(gain)
+    total_samples = _check_total(total_samples)
+    ordered = _check_notes(notes)
+    sr = float(state.sr)
+    fc = (LEAD_LP_BASE_HZ - LEAD_LP_PER_DUTY_HZ * LEAD_PULSE_DUTY) * darkness
+
+    diffs = np.diff([n.start for n in ordered]) if len(ordered) > 1 else np.empty(0)
+    positive = diffs[diffs > 0.0]
+    echo_delay_s = LEAD_ECHO_STEP_FACTOR * float(np.median(positive)) if positive.size else None
+
+    raw = np.zeros(total_samples, dtype=np.float64)
+    for note in ordered:
+        start = _span_samples(note.start, sr)
+        if start >= total_samples:
+            continue
+        span = _span_samples(note.duration + LEAD_SPAN_EXTRA_S, sr)
+        count = min(span, total_samples - start)
+        if count <= 0:
+            continue
+        t = np.arange(count, dtype=np.float64) / sr
+        phase = _note_phases(state, note.start, count, float(midi_hz(note.midi)))
+        tau = max(LEAD_DECAY_TAU_MIN_S, note.duration * LEAD_DECAY_DUR_FRAC)
+        env = _gated_envelope(t, note.duration, LEAD_ATTACK_S, tau, LEAD_RELEASE_TAU_S)
+        raw[start : start + count] += (
+            pulse(phase, LEAD_PULSE_DUTY) * LEAD_PULSE_GAIN + tri4(phase) * LEAD_TRI_GAIN
+        ) * env
+        if echo_delay_s is not None:
+            echo_start = start + _span_samples(echo_delay_s, sr)
+            echo_count = min(count, total_samples - echo_start)
+            if echo_count > 0:
+                echo_t = np.arange(echo_count, dtype=np.float64) / sr
+                echo_phase = _note_phases(
+                    state,
+                    note.start + echo_delay_s,
+                    echo_count,
+                    float(midi_hz(note.midi)),
+                    anchor_s=note.start,
+                )
+                echo_env = _attack_decay(echo_t, LEAD_ATTACK_S, LEAD_ECHO_TAU_S)
+                raw[echo_start : echo_start + echo_count] += (
+                    pulse(echo_phase, LEAD_PULSE_DUTY) * LEAD_ECHO_GAIN * echo_env
+                )
+    return state.lp("lead", raw, fc) * LEAD_LP_GAIN * gain
+
+
+# --- Bass (optional transcribed bassline, vinyl bass voice) ---------------
+
+
+def render_bass(
+    state: SynthState,
+    notes: Sequence[NoteEvent],
+    *,
+    total_samples: int,
+    gain: float = 1.0,
+) -> F64:
+    """Bass: ``tri4*0.65 + tri4(1.5f)*0.16`` through LP 440 Hz (synth-spec
+    Bass; no LP gain pinned, so x1.0).
+
+    musso-cleanup: DESIGN pins no bass envelope, so the lead gated shape
+    (attack/decay/release/span constants) is reused; LP is stateless per
+    call because the frozen ``LP_BUSES`` has no bass bus and
+    ``SynthState.lp`` must reject unknown buses.
+    """
+    gain = _check_gain(gain)
+    total_samples = _check_total(total_samples)
+    ordered = _check_notes(notes)
+    sr = float(state.sr)
+    raw = np.zeros(total_samples, dtype=np.float64)
+    for note in ordered:
+        start = _span_samples(note.start, sr)
+        if start >= total_samples:
+            continue
+        span = _span_samples(note.duration + LEAD_SPAN_EXTRA_S, sr)
+        count = min(span, total_samples - start)
+        if count <= 0:
+            continue
+        t = np.arange(count, dtype=np.float64) / sr
+        phase = _note_phases(state, note.start, count, float(midi_hz(note.midi)))
+        tau = max(LEAD_DECAY_TAU_MIN_S, note.duration * LEAD_DECAY_DUR_FRAC)
+        env = _gated_envelope(t, note.duration, LEAD_ATTACK_S, tau, LEAD_RELEASE_TAU_S)
+        raw[start : start + count] += (
+            tri4(phase) * BASS_TRI_GAIN + tri4(phase * BASS_HARM_MULT) * BASS_HARM_GAIN
+        ) * env
+    y, _zi = apply_lp(raw, BASS_LP_HZ, sr, np.zeros(1, dtype=np.float64))
+    return y * gain
+
+
+# --- Bells (generic/L1 tier only) ------------------------------------------
+
+
+def _bell_echo_allowed(next_ioi_s: float | None) -> bool:
+    """Echo unless the next onset is closer than the frozen IOI floor.
+
+    musso-cleanup: "IOI" read as onset-to-next-onset (the echo lands
+    0.45 s after onset, inside the next note when IOI is short).
+    """
+    return next_ioi_s is None or next_ioi_s >= BELL_ECHO_MIN_IOI_S  # synth-spec Bells: <0.9 s
+
+
+def render_bell(
+    state: SynthState,
+    notes: Sequence[NoteEvent],
+    *,
+    total_samples: int,
+    gain: float = 1.0,
+) -> F64:
+    """Ambient bell (synth-spec Bells): ``tri4*0.7 + pulse(0.125)*0.2``,
+    attack 15 ms, tau 0.42, span 1.8 s, tri-only echo +0.45 s *0.28,
+    through LP 1800 Hz *0.65. Echo suppressed when the IOI to the next
+    onset is <0.9 s. The hook melody never uses this voice (08 H1).
+
+    musso-cleanup: the echo restarts the bell envelope at +0.45 s and is
+    truncated at the note's 1.8 s span.
+    """
+    gain = _check_gain(gain)
+    total_samples = _check_total(total_samples)
+    ordered = _check_notes(notes)
+    sr = float(state.sr)
+    raw = np.zeros(total_samples, dtype=np.float64)
+    for idx, note in enumerate(ordered):
+        start = _span_samples(note.start, sr)
+        if start >= total_samples:
+            continue
+        count = min(_span_samples(BELL_SPAN_S, sr), total_samples - start)
+        if count <= 0:
+            continue
+        t = np.arange(count, dtype=np.float64) / sr
+        phase = _note_phases(state, note.start, count, float(midi_hz(note.midi)))
+        env = _attack_decay(t, BELL_ATTACK_S, BELL_TAU_S)
+        raw[start : start + count] += (
+            tri4(phase) * BELL_TRI_GAIN + pulse(phase, BELL_PULSE_DUTY) * BELL_PULSE_GAIN
+        ) * env
+        next_ioi = ordered[idx + 1].start - note.start if idx + 1 < len(ordered) else None
+        if _bell_echo_allowed(next_ioi):
+            echo_start = start + _span_samples(BELL_ECHO_DELAY_S, sr)
+            echo_count = min(start + count - echo_start, total_samples - echo_start)
+            if echo_count > 0:
+                echo_t = np.arange(echo_count, dtype=np.float64) / sr
+                echo_phase = _note_phases(
+                    state,
+                    note.start + BELL_ECHO_DELAY_S,
+                    echo_count,
+                    float(midi_hz(note.midi)),
+                    anchor_s=note.start,
+                )
+                echo_env = _attack_decay(echo_t, BELL_ATTACK_S, BELL_TAU_S)
+                raw[echo_start : echo_start + echo_count] += (
+                    tri4(echo_phase) * BELL_ECHO_GAIN * echo_env
+                )
+    return state.lp("bell", raw, BELL_LP_HZ) * BELL_LP_GAIN * gain
+
+
+# --- Hiss bus ---------------------------------------------------------------
+
+
+def hiss_seed(schedule_seed: int) -> int:
+    """Derive the hiss LFSR seed from a schedule seed (never fixed/shared).
+
+    musso-cleanup: DESIGN pins "seeded from the schedule seed" with the
+    exact derivation ``TBD:S2``; pinned here as one splitmix64 step over
+    the schedule's frozen ``SEED_NS`` (#29), reusing ``musso.schedule``.
+    """
+    if isinstance(schedule_seed, bool) or not isinstance(schedule_seed, int) or schedule_seed < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueError(f"schedule_seed: must be an int >= 0, got {schedule_seed!r}")
+    return splitmix64(SEED_NS, schedule_seed)
+
+
+def render_hiss(state: SynthState, n_samples: int, *, gain: float = 1.0) -> F64:
+    """Hiss bus: state LFSR15 @7500 -> LP 2400 *0.025 (synth-spec Hiss),
+    one continuous state-threaded stream. ``gain`` is the schedule hiss
+    gain; the *0.025 recipe level always applies.
+    """
+    gain = _check_gain(gain)
+    n_samples = _check_total(n_samples)
+    raw = state.lfsr_state.generate(n_samples, HISS_CLOCK_HZ, float(state.sr))
+    return state.lp("hiss", raw, HISS_LP_HZ) * HISS_GAIN * gain

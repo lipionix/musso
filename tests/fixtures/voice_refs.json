@@ -1,0 +1,108 @@
+{
+  "provenance": {
+    "fixtures": {
+      "bass_notes": [
+        {
+          "confidence": 1.0,
+          "duration": 1.0,
+          "midi": 45,
+          "start": 0.0
+        },
+        {
+          "confidence": 1.0,
+          "duration": 0.5,
+          "midi": 41,
+          "start": 1.0
+        }
+      ],
+      "bass_total_samples": 44100,
+      "bell_notes": [
+        {
+          "confidence": 1.0,
+          "duration": 0.5,
+          "midi": 81,
+          "start": 0.0
+        },
+        {
+          "confidence": 1.0,
+          "duration": 0.5,
+          "midi": 79,
+          "start": 2.0
+        }
+      ],
+      "bell_total_samples": 88200,
+      "hiss_total_samples": 44100,
+      "lead_notes": [
+        {
+          "confidence": 1.0,
+          "duration": 0.5,
+          "midi": 69,
+          "start": 0.0
+        },
+        {
+          "confidence": 1.0,
+          "duration": 0.25,
+          "midi": 72,
+          "start": 0.5
+        },
+        {
+          "confidence": 1.0,
+          "duration": 1.0,
+          "midi": 76,
+          "start": 1.0
+        }
+      ],
+      "lead_total_samples": 55125,
+      "pad_chords": [
+        [
+          48,
+          52,
+          55
+        ],
+        [
+          53,
+          57,
+          60
+        ]
+      ],
+      "pad_slot_samples": 44100
+    },
+    "generated_by": "tools/voice_refs_gen.py: deterministic renders from this implementation (musso.synth.voices, issue #35) at the fixed schedule/fixtures below. No JS voice harness exists in repo (tools/golden_gen.py is P0.4 primitives only), so refs are self-generated per the issue fallback and recorded as such.",
+    "schedule": {
+      "gains": {
+        "bass": 1.0,
+        "hiss": 1.0,
+        "lead": 1.0,
+        "pad": 1.0
+      },
+      "hiss_seed": 16347015096982963590,
+      "hiss_seed_derivation": "splitmix64(SEED_NS, schedule.seed) via musso.synth.voices.hiss_seed",
+      "lead_darkness": 0.6,
+      "pcm_hash": "abababababababababababababababababababababababababababababababab",
+      "seed": 3640100121626758137
+    },
+    "sr": 22050
+  },
+  "voices": {
+    "bass": {
+      "peak": 0.7557343176546092,
+      "rms": 0.20173044982546678
+    },
+    "bell": {
+      "peak": 0.5070567306635824,
+      "rms": 0.10622433247213312
+    },
+    "hiss": {
+      "peak": 0.024999999998242425,
+      "rms": 0.019351158001467406
+    },
+    "lead": {
+      "peak": 0.6723625639329182,
+      "rms": 0.1501135134206506
+    },
+    "pad": {
+      "peak": 0.5936690922480089,
+      "rms": 0.18343773583061473
+    }
+  }
+}
