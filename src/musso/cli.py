@@ -1,17 +1,21 @@
-"""Musso command-line entry point (F1 skeleton + V0 preview, issue #106).
+"""Musso command-line entry point (R4 single-track path, issue #46).
 
-Exit-code numbers: 2 usage, 1 error/refusal, 130 interrupt. The full exit
-matrix is owned by C5 and finalised there; V0 only needs these four.
+``musso FILE`` runs the single-track pipeline in :mod:`musso.single`
+(decode -> cache -> analysis -> transcription -> plan -> render ->
+recall -> atomic WAV write); stdout carries the output path only.
+Refusals exit 1 with no traceback. Multiple inputs (collections) are
+C5's (#51) thin-slice boundary: exactly one INPUT is accepted here.
+
+Exit codes: 2 usage, 1 error/refusal, 130 interrupt.
 """
 
 import argparse
 import sys
 from collections.abc import Sequence
-from pathlib import Path
 
 from musso import __version__
 from musso.doctor import run_doctor
-from musso.preview import PreviewError, run_preview
+from musso.single import SingleTrackError, run_single_track
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -29,12 +33,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="check the environment (python, ffmpeg, packages, model, cache) and exit",
     )
-    parser.add_argument("inputs", nargs="*", metavar="INPUT", help="audio file to preview")
+    parser.add_argument("inputs", nargs="*", metavar="INPUT", help="audio file to process")
     parser.add_argument(
         "-o",
         "--output",
         metavar="OUT",
-        help="output WAV path (default: <stem>.musso-v0.wav in cwd)",
+        help="output WAV path (default: <stem>.musso[-L1|-L0].wav in cwd)",
     )
     parser.add_argument(
         "-f",
@@ -54,10 +58,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         inputs: list[str] = args.inputs
         if len(inputs) != 1:
             parser.error("expected exactly one INPUT file")
-        output = args.output
-        if output is None:
-            output = f"{Path(inputs[0]).stem}.musso-v0.wav"
-        print(run_preview(inputs[0], output, force=args.force))
+        print(run_single_track(inputs[0], args.output, force=args.force))
         return 0
     except SystemExit as exc:
         # argparse raises SystemExit for --help/--version (0) and
@@ -69,7 +70,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)
         return 130
-    except PreviewError as exc:
+    except SingleTrackError as exc:
         print(f"musso: error: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:  # CLI must never print a traceback
