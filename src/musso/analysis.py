@@ -36,6 +36,8 @@ from typing import Any, cast
 import numpy as np
 import scipy.signal  # pyright: ignore[reportMissingTypeStubs]  # scipy ships no stubs
 
+from musso.constants import SAMPLE_RATE
+
 __all__ = [
     "AGGREGATION_WINDOW_S",
     "CHROMA_MIDI_HIGH",
@@ -59,7 +61,6 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-SAMPLE_RATE = 22050
 NPERSEG = 4096
 NOVERLAP = 3072
 HOP_SAMPLES = NPERSEG - NOVERLAP
@@ -271,10 +272,10 @@ def analyze_coarse(pcm: np.ndarray, *, sample_rate: int = SAMPLE_RATE) -> Coarse
         "tuple[np.ndarray, np.ndarray, np.ndarray]",
         scipy.signal.stft(  # pyright: ignore[reportUnknownMemberType]
             pcm,
-            fs=22050,
+            fs=SAMPLE_RATE,
             window="hann",
-            nperseg=4096,
-            noverlap=3072,
+            nperseg=NPERSEG,
+            noverlap=NOVERLAP,
             boundary=None,  # pyright: ignore[reportArgumentType]  # stub too narrow
             padded=False,
         ),
