@@ -12,8 +12,9 @@ named at the constant/helper, never silent):
   "+1.5 steps" without defining a step; echo IOI gating stays unpinned
   ``TBD:P0.8`` in DESIGN, so no gating is applied to the lead echo);
 - bass envelope reuses the lead gated shape (DESIGN pins no bass
-  envelope) and bass LP is stateless per call (``SynthState`` has no
-  bass bus in the frozen ``LP_BUSES``);
+  envelope); bass LP ``zi`` is carried in ``state.lp_zi["bass"]``
+  (the frozen ``LP_BUSES`` has no bass bus, so the key is created
+  on first use and dropped by ``SynthState.reset``);
 - bell echo suppression keys on IOI to the *next* onset and the echo
   restarts the bell envelope at its delay (DESIGN pins delay/gain only);
 - hiss seed derivation is pinned here (DESIGN: exact derivation
@@ -161,19 +162,40 @@ def _gated_envelope(
     return np.where(t <= dur_s, during, after)
 
 
+def _check_start_sample(start_sample: int) -> int:
+    if isinstance(start_sample, bool) or not isinstance(start_sample, int) or start_sample < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueError(f"start_sample: must be an int >= 0, got {start_sample!r}")
+    return start_sample
+
+
 def _note_phases(
-    state: SynthState, start_s: float, count: int, hz: float, *, anchor_s: float | None = None
+    state: SynthState,
+    first_sample: int,
+    count: int,
+    hz: float,
+    *,
+    origin_clock: int,
+    anchor_sample: int | None = None,
 ) -> F64:
-    """Cumsum-equivalent phases (closed form, primitives) from note onset.
+    """Cumsum-equivalent phases (closed form, primitives) at schedule samples.
 
     musso-cleanup: cumsum phase for all voices (DESIGN Primitives). The
-    wow integral is anchored at absolute sample ``anchor_s`` (default the
-    note's own onset) so a delayed echo continues the note's phase.
+    wow integral is anchored at schedule sample ``anchor_sample`` (default
+    ``first_sample``) so a delayed echo continues the note's phase.
+    ``origin_clock`` is the wow clock at schedule sample 0
+    (``state.t_samples - start_sample`` for a windowed block), so phases
+    are pure functions of absolute position: whole and split renders
+    agree bit-for-bit (issue #33 closed form).
     """
     sr = float(state.sr)
-    abs_start = state.t_samples + int(round(start_s * sr))
-    anchor = abs_start if anchor_s is None else state.t_samples + int(round(anchor_s * sr))
+    abs_start = origin_clock + first_sample
+    anchor = abs_start if anchor_sample is None else origin_clock + anchor_sample
     return integrated_phase(abs_start + np.arange(count), hz, sr, phase0=0.0, start=anchor)
+
+
+def _window_overlap(onset: int, span: int, lo: int, hi: int) -> tuple[int, int]:
+    """``[onset, onset+span)`` intersected with window ``[lo, hi)`` (schedule samples)."""
+    return max(onset, lo), min(onset + span, hi)
 
 
 def _span_samples(seconds: float, sr: float) -> int:
@@ -295,6 +317,7 @@ def render_lead(
     total_samples: int,
     darkness: float = LEAD_DARKNESS_DEFAULT,
     gain: float = 1.0,
+    start_sample: int = 0,
 ) -> F64:
     """VINYL lead (synth-spec Hook lead): ``pulse(duty)*0.56 + tri4*0.22``,
     attack 8 ms, gated decay ``tau = max(0.22, dur*0.85)``, release tau
@@ -305,13 +328,24 @@ def render_lead(
     (synth-spec Lead darkness). musso-cleanup: echo step = median IOI of
     ``notes`` (no echo with fewer than 2 distinct onsets) and the echo
     restarts an attack/decay envelope at its onset over the note span.
+
+    ``start_sample`` (musso-cleanup, issue #36): this block covers
+    schedule samples ``[start_sample, start_sample+total_samples)``;
+    note onsets/spans/echoes are schedule-local, so a note straddling
+    the block start contributes its continuation (envelope/phase at
+    note-local position) and the result is the matching slice of the
+    whole render. ``state.t_samples`` is the wow clock at the block
+    start. Default 0 reproduces the pre-#36 isolated render exactly.
     """
     darkness = _check_darkness(darkness)
     gain = _check_gain(gain)
     total_samples = _check_total(total_samples)
+    start_sample = _check_start_sample(start_sample)
     ordered = _check_notes(notes)
     sr = float(state.sr)
     fc = (LEAD_LP_BASE_HZ - LEAD_LP_PER_DUTY_HZ * LEAD_PULSE_DUTY) * darkness
+    origin_clock = state.t_samples - start_sample
+    win_lo, win_hi = start_sample, start_sample + total_samples
 
     diffs = np.diff([n.start for n in ordered]) if len(ordered) > 1 else np.empty(0)
     positive = diffs[diffs > 0.0]
@@ -319,34 +353,42 @@ def render_lead(
 
     raw = np.zeros(total_samples, dtype=np.float64)
     for note in ordered:
-        start = _span_samples(note.start, sr)
-        if start >= total_samples:
-            continue
+        onset = _span_samples(note.start, sr)
         span = _span_samples(note.duration + LEAD_SPAN_EXTRA_S, sr)
-        count = min(span, total_samples - start)
+        seg_lo, seg_hi = _window_overlap(onset, span, win_lo, win_hi)
+        count = seg_hi - seg_lo
         if count <= 0:
             continue
-        t = np.arange(count, dtype=np.float64) / sr
-        phase = _note_phases(state, note.start, count, float(midi_hz(note.midi)))
+        t = (np.arange(seg_lo, seg_hi, dtype=np.float64) - onset) / sr
+        phase = _note_phases(
+            state,
+            seg_lo,
+            count,
+            float(midi_hz(note.midi)),
+            origin_clock=origin_clock,
+            anchor_sample=onset,
+        )
         tau = max(LEAD_DECAY_TAU_MIN_S, note.duration * LEAD_DECAY_DUR_FRAC)
         env = _gated_envelope(t, note.duration, LEAD_ATTACK_S, tau, LEAD_RELEASE_TAU_S)
-        raw[start : start + count] += (
+        raw[seg_lo - win_lo : seg_hi - win_lo] += (
             pulse(phase, LEAD_PULSE_DUTY) * LEAD_PULSE_GAIN + tri4(phase) * LEAD_TRI_GAIN
         ) * env
         if echo_delay_s is not None:
-            echo_start = start + _span_samples(echo_delay_s, sr)
-            echo_count = min(count, total_samples - echo_start)
+            echo_onset = onset + _span_samples(echo_delay_s, sr)
+            echo_lo, echo_hi = _window_overlap(echo_onset, span, win_lo, win_hi)
+            echo_count = echo_hi - echo_lo
             if echo_count > 0:
-                echo_t = np.arange(echo_count, dtype=np.float64) / sr
+                echo_t = (np.arange(echo_lo, echo_hi, dtype=np.float64) - echo_onset) / sr
                 echo_phase = _note_phases(
                     state,
-                    note.start + echo_delay_s,
+                    echo_lo,
                     echo_count,
                     float(midi_hz(note.midi)),
-                    anchor_s=note.start,
+                    origin_clock=origin_clock,
+                    anchor_sample=onset,
                 )
                 echo_env = _attack_decay(echo_t, LEAD_ATTACK_S, LEAD_ECHO_TAU_S)
-                raw[echo_start : echo_start + echo_count] += (
+                raw[echo_lo - win_lo : echo_hi - win_lo] += (
                     pulse(echo_phase, LEAD_PULSE_DUTY) * LEAD_ECHO_GAIN * echo_env
                 )
     return state.lp("lead", raw, fc) * LEAD_LP_GAIN * gain
@@ -361,36 +403,51 @@ def render_bass(
     *,
     total_samples: int,
     gain: float = 1.0,
+    start_sample: int = 0,
 ) -> F64:
     """Bass: ``tri4*0.65 + tri4(1.5f)*0.16`` through LP 440 Hz (synth-spec
     Bass; no LP gain pinned, so x1.0).
 
     musso-cleanup: DESIGN pins no bass envelope, so the lead gated shape
-    (attack/decay/release/span constants) is reused; LP is stateless per
-    call because the frozen ``LP_BUSES`` has no bass bus and
-    ``SynthState.lp`` must reject unknown buses.
+    (attack/decay/release/span constants) is reused. The LP ``zi`` is
+    carried in ``state.lp_zi["bass"]`` (created on first use, dropped by
+    ``reset``) because the frozen ``LP_BUSES`` has no bass bus and
+    ``SynthState.lp`` must reject unknown buses; a first call on a fresh
+    state therefore matches the pre-#36 stateless render exactly.
+    ``start_sample`` windows the block as in :func:`render_lead`.
     """
     gain = _check_gain(gain)
     total_samples = _check_total(total_samples)
+    start_sample = _check_start_sample(start_sample)
     ordered = _check_notes(notes)
     sr = float(state.sr)
+    origin_clock = state.t_samples - start_sample
+    win_lo, win_hi = start_sample, start_sample + total_samples
     raw = np.zeros(total_samples, dtype=np.float64)
     for note in ordered:
-        start = _span_samples(note.start, sr)
-        if start >= total_samples:
-            continue
+        onset = _span_samples(note.start, sr)
         span = _span_samples(note.duration + LEAD_SPAN_EXTRA_S, sr)
-        count = min(span, total_samples - start)
+        seg_lo, seg_hi = _window_overlap(onset, span, win_lo, win_hi)
+        count = seg_hi - seg_lo
         if count <= 0:
             continue
-        t = np.arange(count, dtype=np.float64) / sr
-        phase = _note_phases(state, note.start, count, float(midi_hz(note.midi)))
+        t = (np.arange(seg_lo, seg_hi, dtype=np.float64) - onset) / sr
+        phase = _note_phases(
+            state,
+            seg_lo,
+            count,
+            float(midi_hz(note.midi)),
+            origin_clock=origin_clock,
+            anchor_sample=onset,
+        )
         tau = max(LEAD_DECAY_TAU_MIN_S, note.duration * LEAD_DECAY_DUR_FRAC)
         env = _gated_envelope(t, note.duration, LEAD_ATTACK_S, tau, LEAD_RELEASE_TAU_S)
-        raw[start : start + count] += (
+        raw[seg_lo - win_lo : seg_hi - win_lo] += (
             tri4(phase) * BASS_TRI_GAIN + tri4(phase * BASS_HARM_MULT) * BASS_HARM_GAIN
         ) * env
-    y, _zi = apply_lp(raw, BASS_LP_HZ, sr, np.zeros(1, dtype=np.float64))
+    zi = state.lp_zi.get("bass", np.zeros(1, dtype=np.float64))
+    y, zi_out = apply_lp(raw, BASS_LP_HZ, sr, zi)
+    state.lp_zi["bass"] = zi_out
     return y * gain
 
 
@@ -412,6 +469,7 @@ def render_bell(
     *,
     total_samples: int,
     gain: float = 1.0,
+    start_sample: int = 0,
 ) -> F64:
     """Ambient bell (synth-spec Bells): ``tri4*0.7 + pulse(0.125)*0.2``,
     attack 15 ms, tau 0.42, span 1.8 s, tri-only echo +0.45 s *0.28,
@@ -419,41 +477,56 @@ def render_bell(
     onset is <0.9 s. The hook melody never uses this voice (08 H1).
 
     musso-cleanup: the echo restarts the bell envelope at +0.45 s and is
-    truncated at the note's 1.8 s span.
+    truncated at the note's 1.8 s span. ``start_sample`` windows the
+    block as in :func:`render_lead`.
     """
     gain = _check_gain(gain)
     total_samples = _check_total(total_samples)
+    start_sample = _check_start_sample(start_sample)
     ordered = _check_notes(notes)
     sr = float(state.sr)
+    origin_clock = state.t_samples - start_sample
+    win_lo, win_hi = start_sample, start_sample + total_samples
+    span = _span_samples(BELL_SPAN_S, sr)
     raw = np.zeros(total_samples, dtype=np.float64)
     for idx, note in enumerate(ordered):
-        start = _span_samples(note.start, sr)
-        if start >= total_samples:
-            continue
-        count = min(_span_samples(BELL_SPAN_S, sr), total_samples - start)
+        onset = _span_samples(note.start, sr)
+        seg_lo, seg_hi = _window_overlap(onset, span, win_lo, win_hi)
+        count = seg_hi - seg_lo
         if count <= 0:
             continue
-        t = np.arange(count, dtype=np.float64) / sr
-        phase = _note_phases(state, note.start, count, float(midi_hz(note.midi)))
+        t = (np.arange(seg_lo, seg_hi, dtype=np.float64) - onset) / sr
+        phase = _note_phases(
+            state,
+            seg_lo,
+            count,
+            float(midi_hz(note.midi)),
+            origin_clock=origin_clock,
+            anchor_sample=onset,
+        )
         env = _attack_decay(t, BELL_ATTACK_S, BELL_TAU_S)
-        raw[start : start + count] += (
+        raw[seg_lo - win_lo : seg_hi - win_lo] += (
             tri4(phase) * BELL_TRI_GAIN + pulse(phase, BELL_PULSE_DUTY) * BELL_PULSE_GAIN
         ) * env
         next_ioi = ordered[idx + 1].start - note.start if idx + 1 < len(ordered) else None
         if _bell_echo_allowed(next_ioi):
-            echo_start = start + _span_samples(BELL_ECHO_DELAY_S, sr)
-            echo_count = min(start + count - echo_start, total_samples - echo_start)
+            echo_onset = onset + _span_samples(BELL_ECHO_DELAY_S, sr)
+            # Echo truncated at the note's span end (onset+span), not echo_onset+span.
+            echo_lo = max(echo_onset, win_lo)
+            echo_hi = min(onset + span, win_hi)
+            echo_count = echo_hi - echo_lo
             if echo_count > 0:
-                echo_t = np.arange(echo_count, dtype=np.float64) / sr
+                echo_t = (np.arange(echo_lo, echo_hi, dtype=np.float64) - echo_onset) / sr
                 echo_phase = _note_phases(
                     state,
-                    note.start + BELL_ECHO_DELAY_S,
+                    echo_lo,
                     echo_count,
                     float(midi_hz(note.midi)),
-                    anchor_s=note.start,
+                    origin_clock=origin_clock,
+                    anchor_sample=onset,
                 )
                 echo_env = _attack_decay(echo_t, BELL_ATTACK_S, BELL_TAU_S)
-                raw[echo_start : echo_start + echo_count] += (
+                raw[echo_lo - win_lo : echo_hi - win_lo] += (
                     tri4(echo_phase) * BELL_ECHO_GAIN * echo_env
                 )
     return state.lp("bell", raw, BELL_LP_HZ) * BELL_LP_GAIN * gain
