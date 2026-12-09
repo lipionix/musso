@@ -1,5 +1,7 @@
 """Retro synth voices and range render. Synth stage (issue #1, 05-synth)."""
 
+from dataclasses import dataclass
+
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
@@ -41,3 +43,58 @@ def bitcrush(x: ArrayLike, bits: int) -> F64:
     """Clamp to [-1, 1] first, then quantise to ``s = 2^max(1, bits−1) − 0.5``; no dither."""
     s = 2.0 ** max(1, bits - 1) - 0.5
     return js_round(np.clip(np.asarray(x, dtype=np.float64), -1.0, 1.0) * s) / s
+
+
+@dataclass
+class LfsrState:
+    """Stateful sequential LFSR (DESIGN Synth; issue #31).
+
+    15-bit register in both modes; ``acc``/``out`` carried between calls so
+    streams continue seamlessly across blocks. Generation is a plain
+    sequential loop — no vectorised cumsum (clock-placement drift risk).
+    """
+
+    reg: int
+    acc: float
+    out: float
+    tap: int
+
+    def clock(self) -> float:
+        """One raw shift; feedback into bit 14, output sampled AFTER the shift."""
+        fb = (self.reg ^ (self.reg >> self.tap)) & 1
+        self.reg = (self.reg >> 1) | (fb << 14)
+        self.out = 1.0 if self.reg & 1 else -1.0
+        return self.out
+
+    def sample(self, hz: float, sr: float) -> float:
+        """Advance the float clock accumulator by ``max(1, hz)/sr`` for one
+        output sample; clock while ``acc >= 1``, hold ``out`` between clocks."""
+        self.acc += max(1.0, hz) / sr
+        while self.acc >= 1.0:
+            self.acc -= 1.0
+            self.clock()
+        return self.out
+
+    def generate(self, n: int, hz: float, sr: float) -> F64:
+        """``n`` clocked samples at ``hz``/``sr``, sequentially (state carried)."""
+        out = np.empty(n, dtype=np.float64)
+        for i in range(n):
+            out[i] = self.sample(hz, sr)
+        return out
+
+    def generate_raw(self, n: int) -> F64:
+        """``n`` raw-clock outputs, sequentially (state carried)."""
+        out = np.empty(n, dtype=np.float64)
+        for i in range(n):
+            out[i] = self.clock()
+        return out
+
+
+def create_lfsr(mode: int, seed: int) -> LfsrState:
+    """Create LFSR state: mode 15 (tap bit 1) or 7 (tap bit 6).
+
+    ``reg = seed & 0x7fff || 1``, ``acc = 0``, ``out = +1``.
+    """
+    if mode not in (15, 7):
+        raise ValueError(f"lfsr mode must be 15 or 7, got {mode!r}")
+    return LfsrState(reg=(seed & 0x7FFF) or 1, acc=0.0, out=1.0, tap=1 if mode == 15 else 6)
