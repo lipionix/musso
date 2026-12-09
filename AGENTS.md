@@ -18,14 +18,28 @@ Work is tracked as GitHub issues; issue #1 holds the development plan, protocol,
 
 ## Layout
 - `src/musso/`: package. `tests/`: pytest. Spec: `docs/DESIGN.md`.
+- `docs/INDEX.md`: generated module map — regenerate with
+  `uv run python tools/gen_index.py` after adding/renaming modules or
+  public symbols (CI fails on a stale INDEX).
 
 ## Issue workflow
 - One issue → one branch (`<issue-number>-<slug>`) → one PR whose body has `Closes #N`.
 - Implement only the issue's Scope. Out-of-scope work belongs to other issues.
-- Check every Acceptance item and paste evidence in the PR. Blocked? Comment evidence on the issue, stop.
-- Pick an issue labelled `agent-ready` whose `Depends` issues are all closed.
-  The label means *ready now*: apply it only when every Depends issue is
-  closed, remove it when a new Depends issue is filed.
+- Check every Acceptance item and paste evidence in the PR. Blocked? Comment
+  evidence on the issue (attempts used / last failing command verbatim /
+  next single step), stop.
+- Converge pass: before opening the PR, re-read every Acceptance item
+  against the diff; anything missing is appended to the issue as a gap
+  task — gap count must be 0 before the PR.
+- Pick an issue labelled `agent-ready` with zero open native `blocked_by`
+  issues (edges set at creation via `gh issue create --blocked-by N`; the
+  text `Depends:` line stays as the human-readable record). The label means
+  *ready now*: apply it only when no blocker is open, remove it when a new
+  blocker is filed.
+- Decisions (forward-only, no backfill): if a PR changes a dependency, an
+  architecture boundary in DESIGN.md, or supersedes a prior decision, add
+  one line to `docs/DECISIONS.md`
+  (`YYYY-MM-DD | decision | evidence link | revisit-if trigger`).
 
 ## Guardrails
 - Never commit audio (`*.wav`, `*.flac`, `*.mp3`) or model weights, except the pinned model path in `.gitignore`.
