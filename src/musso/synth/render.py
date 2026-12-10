@@ -114,8 +114,9 @@ reported. Standalone loops in :func:`level_collection` are the R2 staging
 over the same levelled schedules (same trims/common, constant not ramped;
 their existing R2 tanh safety is the only waveshaper). The C3 boundary
 gate asserted here is <=3 LU over 3 s windows per issue #49; the DESIGN
-C-05 <=1.0 LU per-join step conflict stays flagged for V2/V6
-reconciliation (DESIGN appendix, C3 row) and is not resolved here.
+C-05 <=1.0 LU per-join step reading is report-only in v1 (reconciled at
+V6/#60 as a waived gate, DESIGN appendix C3 row) — this module asserts
+only the C3 gate.
 
 musso-cleanup derivations (DESIGN leaves these unpinned; each is named
 where it lives): pad bar duration and chord voicing (below), pad phases
@@ -1281,7 +1282,7 @@ LEVEL_ADJACENT_MAX_LU = 1.0  # synth-spec C3 gate: adjacent per-track integrated
 LEVEL_RANGE_MAX_LU = 1.0  # synth-spec C3 gate (loosened per 08 H6): full-set range
 LEVEL_BOUNDARY_WINDOW_S = 3.0  # synth-spec C3: boundary-step windows are 3 s each side
 LEVEL_BOUNDARY_MAX_LU = 3.0  # synth-spec C3 gate: boundary step at every join (see the
-# C-05 <=1.0 LU per-join conflict flagged for V2/V6 in the module docstring)
+# module docstring: C-05 <=1.0 LU reading is report-only since V6/#60)
 _LEVEL_TP_SAFETY_RETRIES = 2  # musso-cleanup: bounded pass-2 TP safety corrections
 
 
