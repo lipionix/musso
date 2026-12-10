@@ -1449,7 +1449,7 @@ def melody_confidence(source: Transcription | ProcessedLine, segment_duration_s:
 
     Starter formula (DESIGN T2.x, melody confidence row), recorded here
     as the owning task requires — thresholds for the A6 grid are NOT
-    pinned here (they are #22's, ``TBD:P0.8/V2``), and the formula has
+    pinned here (they are #22's, frozen at V6/#60), and the formula has
     no tunable constants beyond the definitional clamps below::
 
         melody_confidence = duration-weighted mean note confidence

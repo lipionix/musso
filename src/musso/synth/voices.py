@@ -9,16 +9,17 @@ named at the constant/helper, never silent):
   the Pad pulse duty, and LP ``dutyIdx`` is read as that duty (no duty
   table exists in DESIGN/repo);
 - lead echo ``step`` = median IOI of the input notes (DESIGN names
-  "+1.5 steps" without defining a step; echo IOI gating stays unpinned
-  ``TBD:P0.8`` in DESIGN, so no gating is applied to the lead echo);
+  "+1.5 steps" without defining a step; echo IOI gating is carried
+  post-v1 in DESIGN, so no gating is applied to the lead echo — the
+  explicit v1 default frozen at V6/#60);
 - bass envelope reuses the lead gated shape (DESIGN pins no bass
   envelope); bass LP ``zi`` is carried in ``state.lp_zi["bass"]``
   (the frozen ``LP_BUSES`` has no bass bus, so the key is created
   on first use and dropped by ``SynthState.reset``);
 - bell echo suppression keys on IOI to the *next* onset and the echo
   restarts the bell envelope at its delay (DESIGN pins delay/gain only);
-- hiss seed derivation is pinned here (DESIGN: exact derivation
-  ``TBD:S2``): ``splitmix64(SEED_NS, schedule_seed)`` via schedule's
+- hiss seed derivation is pinned here (frozen at V6/#60):
+  ``splitmix64(SEED_NS, schedule_seed)`` via schedule's
   frozen NS/step -- never a shared-fixed seed across tracks.
 
 Voices render isolated blocks into float64 arrays. ``SynthState.t_samples``
@@ -559,9 +560,9 @@ def render_bell(
 def hiss_seed(schedule_seed: int) -> int:
     """Derive the hiss LFSR seed from a schedule seed (never fixed/shared).
 
-    musso-cleanup: DESIGN pins "seeded from the schedule seed" with the
-    exact derivation ``TBD:S2``; pinned here as one splitmix64 step over
-    the schedule's frozen ``SEED_NS`` (#29), reusing ``musso.schedule``.
+    musso-cleanup: DESIGN pins "seeded from the schedule seed"; pinned
+    here as one splitmix64 step over the schedule's frozen ``SEED_NS``
+    (#29), reusing ``musso.schedule`` (frozen at V6/#60).
     """
     if isinstance(schedule_seed, bool) or not isinstance(schedule_seed, int) or schedule_seed < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ValueError(f"schedule_seed: must be an int >= 0, got {schedule_seed!r}")

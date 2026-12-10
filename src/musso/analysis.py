@@ -2131,8 +2131,8 @@ __all__ += [
     "store_confidence_grid",
 ]
 
-# Starter thresholds, calibrated by TBD:P0.8/V2 against the synthetic
-# benchmark (DESIGN A5/A6: "Grid thresholds ... TBD:P0.8/V2"). Every
+# Starter thresholds (DESIGN A5/A6), frozen as v1 defaults at V6 (#60)
+# after V2/V2b measured them unchanged. Every
 # grid threshold lives in this block; no other module redefines one.
 # Derivations from the raw scores' scales:
 # - melody confidence (T2.6) is a [0, 1] product (mean note conf x
