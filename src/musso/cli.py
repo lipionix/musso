@@ -123,15 +123,17 @@ def _summary_lines(
 ) -> list[str]:
     """Mandatory collection stderr summary (issue #51, R07 §6)."""
     lines: list[str] = []
+    stems = [_stem(track.path, track.input_index) for track in plan.tracks]
+    width = max((len(stem) for stem in stems), default=0)
     for position, track in enumerate(plan.tracks, start=1):
         schedule = track.schedule
-        stem = _stem(track.path, track.input_index)
+        stem = stems[position - 1]
         recall = recalls.get(track.input_index)
         rung = recall.effective_rung if recall is not None else (schedule.rung or "L2")
         grid = f"{schedule.melody_source or '?'}/{schedule.harmony_source or '?'}"
         segment = f"{_fmt_hms(schedule.segment.start_s)}-{_fmt_hms(schedule.segment.end_s)}"
         lines.append(
-            f"pos {position} {stem} segment={segment} rung={rung} "
+            f"pos {position} {stem:<{width}} segment={segment} rung={rung} "
             f"transpose={schedule.transpose_st:+d}st grid={grid}"
         )
         if not track.fits:
@@ -150,6 +152,9 @@ def _summary_lines(
                 f"({span}) for a different segment"
             )
     lines.extend(_failure_lines(failures))
+    skipped = sum(1 for failure in failures if failure.status == "skipped")
+    failed = sum(1 for failure in failures if failure.status == "failed")
+    lines.append(f"musso: {len(plan.tracks)} rendered, {skipped} skipped, {failed} failed")
     return lines
 
 

@@ -262,7 +262,7 @@ def prepare_track(
         decoded = decode_once(input_path, cache_dir=cache_dir)
     hash_lock = cache_mod.by_pcm_hash_dir(resolved_cache) / f"{decoded.pcm_hash}.lock"
     with _file_lock(hash_lock):
-        cached = _load_cached(decoded, resolved_cache)
+        cached = _load_cached(decoded, resolved_cache, report=stream)
         if cached is not None:
             sidecar, record, phrase = cached
             say(f"cache: sidecar hit ({decoded.pcm_hash[:16]}...), reusing analysis")
@@ -270,7 +270,7 @@ def prepare_track(
             say("cache: sidecar miss, computing analysis")
             with _stage(progress, stem, "analysis"):
                 sidecar, record, phrase = _build_sidecar(
-                    decoded, resolved_cache, say, progress=progress, stem=stem
+                    decoded, resolved_cache, say, progress=progress, stem=stem, report_stream=stream
                 )
     with _stage(progress, stem, "plan"):
         schedule = plan_track(sidecar, phrase)
@@ -520,13 +520,13 @@ def _phrase_from_chosen(chosen: dict[str, object]) -> ProcessedLine | None:
 
 
 def _load_cached(
-    decoded: DecodeResult, resolved_cache: Path
+    decoded: DecodeResult, resolved_cache: Path, *, report: TextIO | None = None
 ) -> tuple[Sidecar, SidecarSegment, ProcessedLine] | None:
     """Sidecar + chosen record + phrase on a usable cache hit, else ``None``."""
     path = sidecar_path(resolved_cache, decoded.pcm_hash)
     if not path.is_file():
         return None
-    sidecar = load_or_discard(path)
+    sidecar = load_or_discard(path, report=report)
     if sidecar is None or sidecar.tonic is None:
         return None
     if abs(sidecar.duration_s - decoded.duration_s) > 1e-6:
@@ -549,6 +549,7 @@ def _build_sidecar(
     *,
     progress: Callable[[str], None] | None = None,
     stem: str = "",
+    report_stream: TextIO | None = None,
 ) -> tuple[Sidecar, SidecarSegment, ProcessedLine]:
     """Cold path: A1-A6 over the decoded PCM, persisted to the sidecar cache."""
     report = say
@@ -653,13 +654,13 @@ def _build_sidecar(
         raise SingleTrackError(f"empty segment {record.start_s}-{record.end_s} s has no audio")
     with _stage(progress, stem, "transcription"):
         _slow_stage_hook()
-        transcription = transcribe(chunk, sr)
+        transcription = transcribe(chunk, sr, report=report_stream)
         if vocal_led.fired and transcription is not None:
             # Dual-source selection (#157/#27): BP posteriorgram/stats stay
             # (DESIGN §7 shared inference); only the note line is replaced
             # by the selection. RMVPE unavailable -> empty line -> selection
             # falls back to the BP notes unchanged.
-            rmvpe = transcribe_rmvpe(chunk, sr)
+            rmvpe = transcribe_rmvpe(chunk, sr, report=report_stream)
             rm_notes = () if rmvpe is None else rmvpe.notes
             selection = select_dual_source(transcription.notes, rm_notes, vocal_led=True)
             transcription = replace(transcription, notes=selection.notes)
@@ -792,8 +793,7 @@ def _load_artifact(cache_base: Path, pcm_hash: str, *, sr: int) -> tuple[np.ndar
     line = (
         f"{prefix}{HOOK_SKETCH_LABEL} | bus {numbers['bus_before']:.2f} -> "
         f"{numbers['bus_after']:.2f} LUFS (target {TARGET_I_LUFS:.2f}), "
-        f"hiss {numbers['hiss_db']:.1f} dB re bus RMS, GR {numbers['gr_db']:.2f} dB, "
-        f"post-crush TP {numbers['tp_db']:.2f} dBTP, seam passed={seam_passed}"
+        f"GR {numbers['gr_db']:.2f} dB, seam passed={seam_passed}"
     )
     return pcm, line
 
@@ -895,26 +895,27 @@ def run_single_track(
     whole = prepared.duration_s < WHOLE_FILE_MAX_S
     say(
         f"segment: {_fmt_hms(record.start_s)}–{_fmt_hms(record.end_s)} "
-        f"({record.start_s:.2f}-{record.end_s:.2f} s{', whole file' if whole else ''})"
+        f"({record.start_s:.2f}-{record.end_s:.2f} s{', whole file' if whole else ''})  "
+        f"tonic: {tonic_name} {tonic_mode}"
     )
-    say(f"tonic: {tonic_name} {tonic_mode}")
-    say(
+    plan_line = (
         f"rung: {recall.effective_rung} "
         f"(grid melody={schedule.melody_source} harmony={schedule.harmony_source} "
-        f"rung={rung}) transpose: {schedule.transpose_st} st"
+        f"rung={rung}) transpose: {schedule.transpose_st:+d} st"
     )
     if schedule.tempo.tempo_bpm is not None:
-        say(
-            f"tempo: {schedule.tempo.tempo_bpm:.1f} bpm, unit {schedule.tempo.unit_bars} bars, "
-            f"phase {schedule.tempo.bar_phase_s:.3f} s"
+        plan_line += (
+            f"  tempo: {schedule.tempo.tempo_bpm:.1f} bpm, "
+            f"unit {schedule.tempo.unit_bars} bars, phase {schedule.tempo.bar_phase_s:.3f} s"
         )
-    say(f"loop: {schedule.loop_length_samples / rendered_sr:.2f} s")
+    plan_line += f"  loop: {schedule.loop_length_samples / rendered_sr:.2f} s"
+    say(plan_line)
     if record.tuning_offset:
-        say("warning: tuning offset beyond grid threshold")
+        say("musso: warning: tuning offset beyond grid threshold")
     if record.low_tempo_confidence:
-        say("warning: low tempo confidence")
+        say("musso: warning: low tempo confidence")
     if record.edge:
-        say("warning: chosen segment touches a track edge")
+        say("musso: warning: chosen segment touches a track edge")
     if recall.effective_rung in ("L0", "L1") or recall.downgraded or record.low_tempo_confidence:
         say(
             "recovery: re-run on a trimmed copy containing the hook "
@@ -922,5 +923,4 @@ def run_single_track(
             "for a different segment"
         )
     _write_wav(target, rendered_pcm, rendered_sr)
-    say(f"output: {target}")
     return target

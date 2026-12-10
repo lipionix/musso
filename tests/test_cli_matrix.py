@@ -281,9 +281,10 @@ def test_collection_mixed_skipped_entries_manifest_matches_files(
 
     # Mandatory stderr summary: positions, transpose, skipped reasons.
     assert re.search(
-        r"pos 1 alpha segment=\d\d:\d\d:\d\d-\d\d:\d\d:\d\d rung=L\d transpose=[+-]\d+st grid=", err
+        r"pos 1 alpha\s+segment=\d\d:\d\d:\d\d-\d\d:\d\d:\d\d rung=L\d transpose=[+-]\d+st grid=",
+        err,
     )
-    assert re.search(r"pos 2 beta segment=", err)
+    assert re.search(r"pos 2 beta\s+segment=", err)
     for stem_path, needle in (
         (corrupt, "corrupt"),
         (silent, "silence"),

@@ -118,7 +118,7 @@ def test_clean_path_report_and_metrics(tmp_path: Path, capsys: pytest.CaptureFix
     assert captured.out.strip() == str(target)
     err = captured.err
     assert "segment: 00:00:00" in err and "(0.00-10.00 s, whole file)" in err
-    assert "transpose: 0 st" in err
+    assert "transpose: +0 st" in err
     assert "grid melody=" in err and "rung=" in err
     assert "hook sketch" in err
     assert "seam passed=True" in err
