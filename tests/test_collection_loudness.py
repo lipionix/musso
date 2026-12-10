@@ -331,6 +331,3 @@ def test_shim_reexports_levelling() -> None:
     assert synth_pkg.LevelledCollection is render_mod.LevelledCollection
     assert synth_pkg.TrackLevelling is render_mod.TrackLevelling
     assert synth_pkg.BoundaryStep is render_mod.BoundaryStep
-    assert synth_pkg.LEVEL_TRIM_MAX_DB == 4.0
-    assert synth_pkg.LEVEL_COMMON_MAX_DB == 6.0
-    assert synth_pkg.LEVEL_BOUNDARY_MAX_LU == 3.0

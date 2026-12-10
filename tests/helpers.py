@@ -5,15 +5,24 @@ ad-hoc generators, and writers only ever target test-owned paths
 (typically pytest ``tmp_path``); never repo audio.
 """
 
+import hashlib
+import json
 import os
 import time
 import wave
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
+from musso.constants import SAMPLE_RATE
+from musso.plan import PlannedTrack
+from musso.schedule import Gains, Key, Segment, SegmentSchedule, Slot, Tempo
 from musso.transcription import NoteEvent
+
+if TYPE_CHECKING:  # noqa: E402
+    from musso.outputs import CollectionOutputs  # noqa: E402
 
 SLOW_STAGE_ENV = "MUSSO_TEST_SLOW_STAGE"
 LOOP_TARGET_ENV = "MUSSO_TEST_LOOP_TARGET_S"  # schedule._loop_durations_s twin (#164)
@@ -247,3 +256,121 @@ def pitch_class_f1(
     recall = matches / len(truth)
     f1 = 2 * precision * recall / (precision + recall) if precision + recall > 0 else 0.0
     return (precision, recall, f1)
+
+
+# --- collection-outputs factories shared by the C4 suites (#165) --------------
+# Supersets of the former per-file copies in test_outputs.py /
+# test_collection_outputs.py (identical melody/bassline/keys; the schedule
+# factory's repeats tiling covers both shapes).
+
+C_MAJ = Key(0, "major")
+G_MAJ = Key(7, "major")
+F_MAJ = Key(5, "major")
+
+MELODY: tuple[NoteEvent, ...] = (
+    NoteEvent(0.0, 0.4, 72, 1.0),
+    NoteEvent(0.5, 0.4, 74, 1.0),
+    NoteEvent(1.0, 0.4, 76, 1.0),
+    NoteEvent(1.5, 0.4, 79, 1.0),
+    NoteEvent(3.5, 0.5, 79, 1.0),
+)
+BASSLINE: tuple[NoteEvent, ...] = (
+    NoteEvent(0.5, 1.0, 48, 1.0),
+    NoteEvent(2.5, 0.5, 43, 1.0),
+)
+
+
+def outputs_pcm_hash(tag: str) -> str:
+    return hashlib.sha256(f"collection-outputs-{tag}".encode()).hexdigest()
+
+
+def make_schedule(
+    key: Key,
+    *,
+    tag: str,
+    roots: tuple[int, int] = (0, 7),
+    melody_source: str = "transcribed",
+    harmony_source: str = "fitted",
+    repeats: int = 1,
+) -> SegmentSchedule:
+    unit_bars, bars = 2, 2 * repeats
+    melody = tuple(
+        NoteEvent(n.start + 4.0 * unit, n.duration, n.midi, n.confidence)
+        for unit in range(repeats)
+        for n in MELODY
+        if n.start + 4.0 * unit < 4.0 * repeats
+    )
+    return SegmentSchedule(
+        pcm_hash=outputs_pcm_hash(tag),
+        segment=Segment(0.0, 4.0 * repeats, False, 0),
+        key=key,
+        tempo=Tempo(unit_bars, 0.0, tempo_bpm=120.0),
+        slots=tuple(Slot(i, 1, roots[i % 2], "major") for i in range(bars)),
+        density_target=0.5,
+        register_centre=69.0,
+        melody=melody,
+        bassline=BASSLINE,
+        gains=Gains(pad=1.0, lead=0.4, bass=0.6, hiss=0.8),
+        melody_source=melody_source,
+        harmony_source=harmony_source,
+        loop_repeats=repeats,
+        sr=SAMPLE_RATE,
+    )
+
+
+def make_planned(
+    input_index: int,
+    schedule: SegmentSchedule,
+    *,
+    path: str | Path | None,
+    fits: bool = True,
+    reason: str | None = None,
+    source_key: Key | None = None,
+    shift_st: int = 0,
+) -> PlannedTrack:
+    return PlannedTrack(
+        input_index=input_index,
+        path=Path(path) if path is not None else None,
+        schedule=schedule,
+        source_key=source_key if source_key is not None else schedule.key,
+        target_key=schedule.key,
+        shift_st=shift_st,
+        fits=fits,
+        reason=reason,
+    )
+
+
+def read_wav_pcm(path: Path) -> tuple[np.ndarray, int]:
+    """``(pcm int16 samples, sample_rate)`` of a mono 16-bit WAV."""
+    with wave.open(str(path), "rb") as wav:
+        assert wav.getnchannels() == 1
+        assert wav.getsampwidth() == 2
+        sr = wav.getframerate()
+        frames = wav.readframes(wav.getnframes())
+    return np.frombuffer(frames, dtype="<i2").copy(), sr
+
+
+def read_manifest(path: Path) -> dict[str, object]:
+    return cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+
+
+def manifest_from_result(result: "CollectionOutputs") -> dict[str, object]:
+    data = read_manifest(result.manifest_path)
+    assert data == result.manifest
+    return data
+
+
+def manifest_tracks(manifest: dict[str, object]) -> list[dict[str, object]]:
+    tracks = manifest["tracks"]
+    assert isinstance(tracks, list)
+    return [cast(dict[str, object], track) for track in cast(list[object], tracks)]
+
+
+def manifest_sub(value: object) -> dict[str, object]:
+    assert isinstance(value, dict)
+    return cast(dict[str, object], value)
+
+
+def manifest_subs(value: object) -> list[dict[str, object]]:
+    assert isinstance(value, list)
+    return [cast(dict[str, object], v) for v in cast(list[object], value)]

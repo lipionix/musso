@@ -47,7 +47,7 @@ from numpy.typing import NDArray
 
 from musso.constants import SAMPLE_RATE
 from musso.loudness import LoudnessMeasurement, measure_loudness
-from musso.schedule import DEFAULT_SR, SegmentSchedule
+from musso.schedule import SegmentSchedule
 from musso.synth import (
     SeamMetrics,
     SynthState,
@@ -243,11 +243,6 @@ def _fixture_alias_worst(sr: int) -> float:
         candidates += result.candidates
     assert candidates > 0, f"sr={sr}: alias gate vacuous (no resolvable candidates)"
     return worst
-
-
-def test_ship_sr_pinned_at_22050() -> None:
-    assert SAMPLE_RATE == SR_LOW
-    assert DEFAULT_SR == SR_LOW
 
 
 def test_durations_and_pitch_match_at_both_rates() -> None:

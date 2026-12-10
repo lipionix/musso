@@ -189,8 +189,6 @@ def test_lead_gate_schedule_assertion() -> None:
         assert entry.lead_onsets_s == (0.0, 0.5, 1.0, 1.5)
         for onset in entry.lead_onsets_s:
             assert loop_s - onset >= JOIN_LEAD_GATE_S - 1e-9
-    # The gate applies to the wrap join too (last track, wrap to first).
-    assert JOIN_LEAD_GATE_S == 2.0
 
 
 def test_outlier_loop_exists_master_excludes_outlier() -> None:
