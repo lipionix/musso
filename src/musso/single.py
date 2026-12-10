@@ -22,14 +22,22 @@ Collection dispatch (multiple inputs, directories) is C5's (#51); this
 module handles exactly one track. :func:`prepare_track` exposes the
 decode -> analysis -> plan stages for that reuse, and
 :func:`run_single_track` renders from a prepared track unchanged.
+:func:`prepare_tracks` (C6, #52) runs those stages over many tracks in
+a process pool with identical, input-ordered outcomes.
 """
 
+import fcntl
+import io
 import json
 import math
 import os
 import sys
+import threading
+import time
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO, cast
@@ -55,7 +63,14 @@ from musso.analysis import (
     store_segment_candidates,
     store_segment_stats,
 )
-from musso.decode import DecodeError, DecodeResult, decode_once
+from musso.decode import (
+    DecodeCorruptError,
+    DecodeError,
+    DecodeResult,
+    DecodeSilenceError,
+    DecodeTooShortError,
+    decode_once,
+)
 from musso.schedule import SegmentSchedule, plan_track
 from musso.sidecar import (
     Segment as SidecarSegment,
@@ -84,11 +99,86 @@ from musso.transcription import (
     melody_confidence as melody_confidence_score,
 )
 
-__all__ = ["PreparedTrack", "SingleTrackError", "prepare_track", "run_single_track"]
+__all__ = [
+    "PrepareOutcome",
+    "PreparedTrack",
+    "SingleTrackError",
+    "prepare_track",
+    "prepare_tracks",
+    "run_single_track",
+]
 
 FALLBACK_SEGMENT_S = 24.0  # >=32 s with an empty A2 search: first 24 s (V0 wiring)
 _PHRASE_KEY = "r4_phrase"
 _PITCH_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+_SKIPPED_DECODE = (DecodeCorruptError, DecodeSilenceError, DecodeTooShortError)
+_HEARTBEAT_INTERVAL_S = 1.0  # <= 2 s budget (C6): one line per track per second while a stage runs
+_SLOW_STAGE_ENV = "MUSSO_TEST_SLOW_STAGE"  # F1 test hook (helpers.apply_slow_stage_hook twin)
+
+
+@contextmanager
+def _file_lock(path: Path) -> Generator[None, None, None]:
+    """Exclusive ``flock`` on ``path`` (released on exit / process death).
+
+    Serializes cache writes across pool workers: the decode index +
+    PCM tmp files (decode phase) and the per-PCM-hash sidecar (analysis
+    phase). A same-hash duplicate waits, then sees the finished
+    sidecar as a cache hit instead of racing the atomic replace.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
+@contextmanager
+def _stage(
+    progress: Callable[[str], None] | None, stem: str, stage: str
+) -> Generator[None, None, None]:
+    """One progress stage: start line, per-second heartbeats, done line.
+
+    Format: ``progress <stem>: <stage> elapsed=<s>s`` (heartbeat lines
+    repeat the same shape with growing elapsed; stage end re-emits it
+    as ``<stage> done elapsed=<s>s``). No-op when ``progress`` is None.
+    """
+    if progress is None:
+        yield
+        return
+    started = time.perf_counter()
+    progress(f"progress {stem}: {stage} elapsed=0.0s")
+    stopped = threading.Event()
+
+    def heartbeat() -> None:
+        while not stopped.wait(_HEARTBEAT_INTERVAL_S):
+            progress(f"progress {stem}: {stage} elapsed={time.perf_counter() - started:.1f}s")
+
+    thread = threading.Thread(target=heartbeat, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        thread.join()
+        progress(f"progress {stem}: {stage} done elapsed={time.perf_counter() - started:.1f}s")
+
+
+def _slow_stage_hook() -> None:
+    """Sleep ``MUSSO_TEST_SLOW_STAGE`` seconds when set (F1 helper hook).
+
+    Production twin of ``tests/helpers.apply_slow_stage_hook``: lets the
+    C6 kill test hang the transcription stage deterministically. Only
+    the cache-miss build path calls it, so cache hits stay fast.
+    """
+    raw = os.environ.get(_SLOW_STAGE_ENV, "").strip()
+    if not raw:
+        return
+    seconds = float(raw)
+    if seconds > 0:
+        time.sleep(seconds)
 
 
 class SingleTrackError(Exception):
@@ -115,32 +205,73 @@ class PreparedTrack:
     from_cache: bool = False
 
 
+@dataclass(frozen=True)
+class PrepareOutcome:
+    """One ``prepare_tracks`` slot: a prepared track or its per-track failure.
+
+    ``status`` is ``"ok"`` (``prepared`` set) or ``"skipped"`` (decode
+    refusal) / ``"failed"`` (any later exception) with ``reason`` —
+    the same classification the sequential CLI loop applies, computed
+    in the worker so a failure never aborts the batch. ``elapsed_s``
+    is the worker's own wall time for the track (verbose timing).
+    """
+
+    status: str  # "ok" | "skipped" | "failed"
+    prepared: PreparedTrack | None = None
+    reason: str = ""
+    elapsed_s: float = 0.0
+
+
 def prepare_track(
     input_path: str | Path,
     *,
     report: TextIO | None = None,
     cache_dir: Path | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> PreparedTrack:
     """Decode once, reuse/build the sidecar analysis, plan one track.
 
     Decode refusals propagate as :class:`musso.decode.DecodeError`
     subtypes (the multi-input caller classifies skipped vs failed);
     analysis/planning failures propagate unchanged. Nothing renders.
+
+    ``progress``, when given, receives one ``progress <stem>: <stage>
+    elapsed=<s>s`` line at stage start, a heartbeat at least every
+    ``_HEARTBEAT_INTERVAL_S`` seconds while the stage runs, a
+    ``<stage> done elapsed=<s>s`` line at stage end, and a final
+    ``progress <stem>: done elapsed=<s>s`` per track. Cache writes are
+    flock-serialized (decode index, then per-PCM-hash sidecar) so pool
+    workers — including same-hash duplicates — never race a tmp file.
+    ORT sessions are per-process (created inside each worker), with
+    ``intra_op_num_threads=1`` already pinned in transcription.
     """
     stream = sys.stderr if report is None else report
 
     def say(line: str) -> None:
         print(line, file=stream)
 
-    decoded = decode_once(input_path, cache_dir=cache_dir)
     resolved_cache = cache_dir if cache_dir is not None else cache_mod.cache_dir()
-    cached = _load_cached(decoded, resolved_cache)
-    if cached is not None:
-        sidecar, record, phrase = cached
-        say(f"cache: sidecar hit ({decoded.pcm_hash[:16]}...), reusing analysis")
-    else:
-        say("cache: sidecar miss, computing analysis")
-        sidecar, record, phrase = _build_sidecar(decoded, resolved_cache, say)
+    resolved_cache.mkdir(parents=True, exist_ok=True)
+    stem = Path(input_path).stem or Path(input_path).name
+    track_started = time.perf_counter()
+    with _stage(progress, stem, "decode"), _file_lock(resolved_cache / "decode.lock"):
+        decoded = decode_once(input_path, cache_dir=cache_dir)
+    hash_lock = cache_mod.by_pcm_hash_dir(resolved_cache) / f"{decoded.pcm_hash}.lock"
+    with _file_lock(hash_lock):
+        cached = _load_cached(decoded, resolved_cache)
+        if cached is not None:
+            sidecar, record, phrase = cached
+            say(f"cache: sidecar hit ({decoded.pcm_hash[:16]}...), reusing analysis")
+        else:
+            say("cache: sidecar miss, computing analysis")
+            with _stage(progress, stem, "analysis"):
+                sidecar, record, phrase = _build_sidecar(
+                    decoded, resolved_cache, say, progress=progress, stem=stem
+                )
+    with _stage(progress, stem, "plan"):
+        schedule = plan_track(sidecar, phrase)
+    if progress is not None:
+        progress(f"progress {stem}: done elapsed={time.perf_counter() - track_started:.1f}s")
     return PreparedTrack(
         input_path=Path(input_path),
         pcm_hash=decoded.pcm_hash,
@@ -148,9 +279,129 @@ def prepare_track(
         sidecar=sidecar,
         record=record,
         phrase=phrase,
-        schedule=plan_track(sidecar, phrase),
+        schedule=schedule,
         from_cache=cached is not None,
     )
+
+
+def _prepare_worker(task: tuple[str, str | None, bool]) -> PrepareOutcome:
+    """Pool worker: prepare one PATH (decodes itself, F3 path shared).
+
+    Runs in a child process: report/progress go to the inherited
+    stderr fd (``os.write(2, ...)`` keeps lines whole under
+    concurrency), suppressed entirely when ``quiet``. Failures are
+    classified here (decode refusal -> skipped, anything else ->
+    failed) and returned as data, so the batch continues and results
+    stay picklable plain values.
+    """
+    path_str, cache_str, quiet = task
+    started = time.perf_counter()
+
+    def progress(line: str) -> None:
+        if not quiet:
+            os.write(2, (line + "\n").encode())
+
+    try:
+        prepared = prepare_track(
+            path_str,
+            report=None if not quiet else io.StringIO(),
+            cache_dir=Path(cache_str) if cache_str is not None else None,
+            progress=None if quiet else progress,
+        )
+    except _SKIPPED_DECODE as exc:
+        return PrepareOutcome(
+            "skipped", reason=str(exc) or exc.__class__.__name__, elapsed_s=_elapsed(started)
+        )
+    except Exception as exc:
+        return PrepareOutcome(
+            "failed", reason=str(exc) or exc.__class__.__name__, elapsed_s=_elapsed(started)
+        )
+    return PrepareOutcome("ok", prepared=prepared, elapsed_s=_elapsed(started))
+
+
+def _elapsed(started: float) -> float:
+    return time.perf_counter() - started
+
+
+def prepare_tracks(
+    input_paths: list[Path],
+    *,
+    workers: int = 1,
+    report: TextIO | None = None,
+    cache_dir: Path | None = None,
+    quiet: bool = False,
+) -> list[PrepareOutcome]:
+    """Prepare many tracks, optionally in a ``ProcessPoolExecutor``.
+
+    Outcomes align 1:1 with ``input_paths`` (input order preserved
+    regardless of completion order → collection planning, manifest
+    indices and failure entries identical to sequential execution).
+    Exact duplicate paths are dispatched once and share the first
+    outcome; same-hash duplicates from different paths are serialized
+    by the per-hash flock in :func:`prepare_track` (the second sees a
+    cache hit). Each worker decodes its own PATH and writes its
+    sidecar atomically as it finishes (crash-safe incremental).
+
+    ``workers <= 1`` runs sequentially in-process (``report`` honored
+    for progress lines). With a pool, workers write report/progress
+    to the inherited stderr fd — a custom in-process ``report``
+    stream cannot cross the process boundary; ``quiet=True``
+    suppresses worker output entirely.
+    """
+    unique_index: dict[str, int] = {}
+    order: list[int] = []
+    for index, path in enumerate(input_paths):
+        first = unique_index.setdefault(str(path), index)
+        if first == index:
+            order.append(index)
+
+    def run_one(index: int) -> PrepareOutcome:
+        stream = report
+        if quiet:
+            stream = io.StringIO()
+
+        def say_progress(line: str) -> None:
+            if not quiet:
+                print(line, file=stream if stream is not None else sys.stderr)
+
+        started = time.perf_counter()
+        try:
+            prepared = prepare_track(
+                input_paths[index],
+                report=stream,
+                cache_dir=cache_dir,
+                progress=None if quiet else say_progress,
+            )
+        except _SKIPPED_DECODE as exc:
+            return PrepareOutcome(
+                "skipped", reason=str(exc) or exc.__class__.__name__, elapsed_s=_elapsed(started)
+            )
+        except Exception as exc:
+            return PrepareOutcome(
+                "failed", reason=str(exc) or exc.__class__.__name__, elapsed_s=_elapsed(started)
+            )
+        return PrepareOutcome("ok", prepared=prepared, elapsed_s=_elapsed(started))
+
+    if workers <= 1 or len(order) <= 1:
+        by_index: dict[int, PrepareOutcome] = {index: run_one(index) for index in order}
+    else:
+        tasks = [
+            (
+                str(input_paths[index]),
+                str(cache_dir) if cache_dir is not None else None,
+                quiet,
+            )
+            for index in order
+        ]
+        with ProcessPoolExecutor(max_workers=min(workers, len(order))) as pool:
+            futures = [pool.submit(_prepare_worker, task) for task in tasks]
+            by_index = {
+                index: future.result() for index, future in zip(order, futures, strict=True)
+            }
+    outcomes: list[PrepareOutcome] = []
+    for path in input_paths:
+        outcomes.append(by_index[unique_index[str(path)]])
+    return outcomes
 
 
 def _fmt_hms(seconds: float) -> str:
@@ -288,7 +539,12 @@ def _load_cached(
 
 
 def _build_sidecar(
-    decoded: DecodeResult, resolved_cache: Path, say: Callable[[str], None]
+    decoded: DecodeResult,
+    resolved_cache: Path,
+    say: Callable[[str], None],
+    *,
+    progress: Callable[[str], None] | None = None,
+    stem: str = "",
 ) -> tuple[Sidecar, SidecarSegment, ProcessedLine]:
     """Cold path: A1-A6 over the decoded PCM, persisted to the sidecar cache."""
     report = say
@@ -372,7 +628,9 @@ def _build_sidecar(
     chunk = pcm[lo:hi]
     if chunk.size == 0:
         raise SingleTrackError(f"empty segment {record.start_s}-{record.end_s} s has no audio")
-    transcription = transcribe(chunk, sr)
+    with _stage(progress, stem, "transcription"):
+        _slow_stage_hook()
+        transcription = transcribe(chunk, sr)
 
     bass_agreement: float | None = None
     key_disagreement = False

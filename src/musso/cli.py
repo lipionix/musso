@@ -3,7 +3,9 @@
 ``musso INPUT [INPUT...] [-o OUT] [-f] [-v] [-q]`` expands inputs in
 argv order (directories alpha-sorted, audio extensions only, inline),
 prepares each track through :func:`musso.single.prepare_track`
-(decode -> sidecar cache/analysis -> plan), dedupes exact duplicates
+(decode -> sidecar cache/analysis -> plan; >= 2 expanded inputs run
+that preparation in the C6 process pool, #52, with input-ordered
+outcomes identical to sequential execution), dedupes exact duplicates
 by PCM hash, then dispatches on the usable count:
 
 - 0 usable -> exit 1 (every skipped/failed reason on stderr);
@@ -38,6 +40,7 @@ Exit codes: 0 rendered / 1 runtime or refusal / 2 usage /
 
 import argparse
 import io
+import os
 import sys
 import time
 from collections.abc import Sequence
@@ -63,7 +66,13 @@ from musso.outputs import (
     write_collection_outputs,
 )
 from musso.plan import CollectionInput, CollectionPlan, expand_inputs, plan_collection
-from musso.single import PreparedTrack, SingleTrackError, prepare_track, run_single_track
+from musso.single import (
+    PreparedTrack,
+    SingleTrackError,
+    prepare_track,
+    prepare_tracks,
+    run_single_track,
+)
 from musso.synth.render import level_collection
 
 _SKIPPED_DECODE = (DecodeCorruptError, DecodeSilenceError, DecodeTooShortError)
@@ -78,6 +87,11 @@ def _fmt_hms(seconds: float) -> str:
 
 def _reason(exc: BaseException) -> str:
     return str(exc) or exc.__class__.__name__
+
+
+def _parallel_workers(count: int) -> int:
+    """C6 pool size: ``min(4, cpu-1)``, at least 1, never above ``count``."""
+    return max(1, min(4, (os.cpu_count() or 2) - 1, count))
 
 
 @dataclass(frozen=True)
@@ -233,10 +247,28 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     usable: list[PreparedTrack] = []
     seen_hashes: dict[str, Path] = {}
-    for path in expanded:
+
+    def accept(path: Path, prepared: PreparedTrack) -> None:
+        first = seen_hashes.get(prepared.pcm_hash)
+        if first is not None:
+            failures.append(
+                _Failure(
+                    path,
+                    "skipped",
+                    f"duplicate of {first} (same PCM hash {prepared.pcm_hash[:16]}...)",
+                    pcm_hash=prepared.pcm_hash,
+                )
+            )
+        else:
+            seen_hashes[prepared.pcm_hash] = path
+            usable.append(prepared)
+
+    if len(expanded) == 1:
+        # Single expanded input: sequential prepare (unchanged #51 path).
+        path = expanded[0]
         started = time.perf_counter()
         try:
-            prepared = prepare_track(path, report=report_stream)
+            prepared_one = prepare_track(path, report=report_stream)
         except _SKIPPED_DECODE as exc:
             failures.append(_Failure(path, "skipped", _reason(exc)))
         except DecodeError as exc:
@@ -244,20 +276,26 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         except Exception as exc:  # analysis/plan failure: never abort the run
             failures.append(_Failure(path, "failed", _reason(exc)))
         else:
-            first = seen_hashes.get(prepared.pcm_hash)
-            if first is not None:
-                failures.append(
-                    _Failure(
-                        path,
-                        "skipped",
-                        f"duplicate of {first} (same PCM hash {prepared.pcm_hash[:16]}...)",
-                        pcm_hash=prepared.pcm_hash,
-                    )
-                )
-            else:
-                seen_hashes[prepared.pcm_hash] = path
-                usable.append(prepared)
+            accept(path, prepared_one)
         timing(f"prepare {path.stem}", started)
+    else:
+        # C6 (#52): parallel prepare. Outcomes align with `expanded`
+        # (input order), so usable order, failure entries and manifest
+        # indices are identical to the sequential loop above; per-track
+        # failures ride along as data, the batch always continues.
+        outcomes = prepare_tracks(
+            expanded,
+            workers=_parallel_workers(len(expanded)),
+            report=report_stream,
+            quiet=args.quiet,
+        )
+        for path, outcome in zip(expanded, outcomes, strict=True):
+            if outcome.prepared is None:
+                failures.append(_Failure(path, outcome.status, outcome.reason))
+            else:
+                accept(path, outcome.prepared)
+            if args.verbose:
+                say(f"timing: prepare {path.stem} {outcome.elapsed_s:.3f}s")
 
     if not usable:
         for line in _failure_lines(failures):
