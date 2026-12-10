@@ -88,9 +88,13 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
    contour is the chorus signal. The vocal term activates only if the
    RMVPE spike (row D-07) triggers; the A2b rescoring functions are
    production code (weight 1.0, `musso.analysis`) but the v1 CLI path
-   does not call them (see step 7) — frozen at V6. Revisit-if: a
-   vocal-led producer wires the term into the CLI, or candidate
-   generation yields a top-3 with oracle ≥0.5 on ≥32 s fixtures (#56).
+   does not call them (see step 7) — frozen at V6. Post-v1 (#157): a
+   starter vocal-led producer (median p2/p1 spectral-peak ratio band,
+   Appendix A2b) wires the term into the CLI path when it fires;
+   silent tracks keep the v1 ranking. Revisit-if: real-track evidence
+   for the producer band, or candidate generation yields a top-3 with
+   oracle ≥0.5 on ≥32 s fixtures (#56; measured #158: generation is
+   still the bottleneck, selection exonerated).
 4. **Segment-local stats from the transcription posteriorgram** (08 H4):
    PC histogram, bass root = lowest salient pitch per half-bar, and the
    contour head doubles as the contour-only fallback rung. STFT chroma is
@@ -134,10 +138,13 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
    once, sha256-pinned into the XDG cache, never vendored (361 MB).
    V6 freeze: the trigger was met at P0.7 (note-F1 1/10 FAIL) and the
    dual-source line was productionized (#27: `transcribe_dual_source`),
-   but `vocal_led` has no producer yet, so the v1 CLI path transcribes
+   but `vocal_led` had no producer yet, so the v1 CLI path transcribes
    with Basic Pitch only (`musso.single` calls `transcribe()`); RMVPE
-   remains a caller-driven library path, not a CLI default. Revisit-if:
-   a vocal-led classifier/producer is adopted (post-v1/GUI issue set).
+   remained a caller-driven library path, not a CLI default. Post-v1
+   (#157): the starter producer (step 3) supplies `vocal_led`;
+   `musso.single` then runs dual-source selection (BP posteriorgram
+   kept for stats, note line replaced by the selection; RMVPE absent
+   falls back to the BP line). Silent tracks stay BP-only.
    V2 production evidence is consistent with BP-only: note-F1 10/10
    PASS and 48/48 PASS on held-out (#54/#55).
 8. **Confidence: 2-D grid** (05 #4), replacing the 1-D ladder and its
@@ -514,7 +521,7 @@ classified. Owners use task IDs from GitHub issues.
 | D-04 | Synth stereo | Demoted to spike (decorrelated hiss + slight bell pan, mono-compat check); mono default fingerprint (07 §3) | — | spike, gated |
 | D-05 | tty prompt on low rung | Deferred to GUI; default NO in CLI. User decision needed before any CLI prompt (07 §6) | Optional tty prompt (07 §6 proposal) — deferred-no | GUI issue set |
 | D-06 | Dither | **Hiss-not-dither:** no TPDF anywhere; hiss (several LSB rms at 10-bit) is the decorrelator; truncation-tones trigger adds hiss, not dither (08 M5) | "+1-LSB TPDF dither" (05 #11) — superseded | resolved |
-| D-07 | RMVPE / Demucs / RoFormer / Essentia / SongFormer / mt3 spikes | RMVPE: trigger met at P0.7, productionized (#27) as a caller-driven library path; not wired into the v1 CLI (BP-only there, no `vocal_led` producer). SongFormer: REJECTED license-first, no trial (#56). Demucs/RoFormer: no separation source adopted; stem A/B owed only if one is adopted (#55). Essentia: only on key/perf gate miss — none recorded. mt3: no trigger met. None are v1 CLI defaults beyond the RMVPE library path | — | frozen at V6 (#60); triggers per row above |
+| D-07 | RMVPE / Demucs / RoFormer / Essentia / SongFormer / mt3 spikes | RMVPE: trigger met at P0.7, productionized (#27) as a caller-driven library path; not wired into the v1 CLI (BP-only there, no `vocal_led` producer) — post-v1 (#157): starter producer wired, dual-source selection + A2b term fire only when it fires (DECISIONS #157 line). SongFormer: REJECTED license-first, no trial (#56). Demucs/RoFormer: no separation source adopted; stem A/B owed only if one is adopted (#55). Essentia: only on key/perf gate miss — none recorded. mt3: no trigger met. None are v1 CLI defaults beyond the RMVPE library path | — | frozen at V6 (#60); triggers per row above |
 | D-08 | beat_this | Spike only if >2/10 fixtures get wrong bar length (08 C1); torch tax otherwise unjustified. V2c disposition (#56): NOT TRIGGERED (bar 9/10 PASS) | — | trigger recorded at V6 (#60); revisit-if a benchmark shows >2/10 wrong bar length |
 | D-09 | Vinyl mode | Phase-2 discrete preset (9-bit crush, its wow), no extraction rendering, no recognizability slider (03 phase order, kept) | — | phase-2 |
 
@@ -591,6 +598,7 @@ are not re-inventoried as live constants.
 | Candidates kept | top-3 stored in sidecar; rank-1 chosen by default; files <32 s = whole file, no search — frozen policy | #16; DESIGN §2–3 | V6 |
 | Pure-loop ambiguity gate | top1/top2 score ratio ≥0.8 asserted on identical-4-bar loop (sim matrix ≤2400²) — test gate | #16 | V2 |
 | Vocal term weight (A2b) | 1.0 added to candidate score — starter, CONDITIONAL on P0.5 Decision = adopt RMVPE | #21 | V2/V6 |
+| Vocal-led producer band (#157) | median p2/p1 spectral-peak ratio (top-2 peaks, 100–2000 Hz, every 16th STFT frame) in [0.25, 0.55] → fired; synthetic calibration: harmonic 0.38–0.45, sine ≤0.12, pulse ≥0.69 (10/10 vocal-like fired, 0/10 instrumental across P0.2 + longform) — starter, post-v1 | #157 | post-v1 calibration; revisit-if real-track evidence |
 
 ### A4/A4b: tempo + bar grid
 
