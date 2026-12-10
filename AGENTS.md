@@ -2,7 +2,7 @@
 
 ## Project
 Musso: Python CLI that turns favorite tracks into ambient retro loops. Python 3.12+, `uv`, ffmpeg (system).
-Work is tracked as GitHub issues; issue #1 holds the development plan, protocol, invariants and glossary. Read it first.
+Work is tracked as GitHub issues; issue #1 holds the development plan, protocol, invariants and glossary. Read its Protocol section only for workflow tasks — code tasks start from the reading map below.
 
 ## Commands
 - Setup: `uv sync`
@@ -22,10 +22,25 @@ Work is tracked as GitHub issues; issue #1 holds the development plan, protocol,
   `uv run python tools/gen_index.py` after adding/renaming modules or
   public symbols (CI fails on a stale INDEX).
 
+## Reading map (load only the row you touch)
+- decode/cache/doctor → `src/musso/{decode,cache,doctor}.py` + cli dispatch; `tests/test_{decode,doctor}.py`; DESIGN §1.
+- analysis coarse/tonic/segments → `analysis.py` banner sections A1/A3/A2; `tests/test_analysis_*.py`.
+- tempo/bar → `analysis.py` A4/A4b + `schedule.Tempo`; DESIGN §6; `tests/test_tempo*.py`.
+- segment stats / confidence grid → `analysis.py` A5/A6; DESIGN §8; `tests/test_grid.py`, `test_segment_stats.py`.
+- transcription / Basic Pitch / RMVPE → `transcription.py` (+`model.py`); DESIGN §7; `tests/test_transcription.py`, `test_rmvpe.py`.
+- synth voices / seam / levelling → `synth/{primitives,voices,render}.py` banners (S5–S7/R2/C2/C3); DESIGN Synth; `tests/test_{voices,seam,collection_*}.py`.
+- plan / collection order → `plan.py` + `schedule.plan_track`; DESIGN §10; `tests/test_plan.py`.
+- sidecar / schema → `sidecar.py` `FIELD_REGISTRY` + DESIGN Sidecar appendix; `tests/test_sidecar.py`.
+- CLI / outputs / single → `cli.py`, `single.py`, `outputs.py`; DESIGN Product/§13; `tests/test_cli_matrix.py`, `test_outputs.py`.
+- frozen constants → grep the code constant; DESIGN Appendix row only for disposition/owner.
+Grep the symbol + read section banners first; whole-file reads only when editing the monolith itself.
+
 ## Issue workflow
 - One issue → one branch (`<issue-number>-<slug>`) → one PR whose body has `Closes #N`.
 - Implement only the issue's Scope. Out-of-scope work belongs to other issues.
-- Check every Acceptance item and paste evidence in the PR. Blocked? Comment
+- Check every Acceptance item and paste evidence in the PR — written once,
+  in the PR body only; do not duplicate it as Done lines on the issue.
+  Blocked? Comment
   evidence on the issue (attempts used / last failing command verbatim /
   next single step), stop.
 - Converge pass: before opening the PR, re-read every Acceptance item
@@ -43,7 +58,7 @@ Work is tracked as GitHub issues; issue #1 holds the development plan, protocol,
 
 ## Guardrails
 - Never commit audio (`*.wav`, `*.flac`, `*.mp3`) or model weights, except the pinned model path in `.gitignore`.
-- Evidence/Done lines name only the DESIGN.md hardware-floor class — never hostname, username, or personal machine specs.
+- Evidence lines name only the DESIGN.md hardware-floor class — never hostname, username, or personal machine specs.
 - New runtime dependency needs its own issue first.
 - Do not edit `.github/` or this file unless the issue says so.
 - Never push to `main`; never force-push.
