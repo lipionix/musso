@@ -1,18 +1,18 @@
-"""Generate docs/INDEX.md: module -> public symbols -> owning test files.
+"""Generate docs/INDEX.md: module -> public symbols.
 
 Regenerate after adding modules/symbols: `uv run python tools/gen_index.py`.
 Module-level only (no line numbers — they rot in large files; grep the
-symbol or read the section banners instead).
+symbol or read the section banners instead). No owning-tests column: the
+old text-search mapping was inaccurate (a 9-line stub claimed 14 tests);
+find tests with `grep -rln "musso.<module>" tests/`.
 """
 
 import ast
-import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "musso"
 OUT = ROOT / "docs" / "INDEX.md"
-TEST_GLOBS = ("tests/test_*.py", "tools/test_*.py")
 
 
 def public_symbols(path: Path) -> list[str]:
@@ -35,25 +35,6 @@ def public_symbols(path: Path) -> list[str]:
     return sorted(names)
 
 
-def owning_tests(module: str, symbols: list[str]) -> list[str]:
-    hits = []
-    parent = module.rsplit(".", 1)[0] if "." in module else ""
-    for pattern in TEST_GLOBS:
-        for test in sorted(ROOT.glob(pattern)):
-            text = test.read_text()
-            if f"musso.{module}" in text or f"musso import {module}" in text:
-                hits.append(str(test.relative_to(ROOT)))
-            elif (
-                parent
-                and f"musso.{parent}" in text
-                and any(re.search(rf"\b{re.escape(sym)}\b", text) for sym in symbols)
-            ):
-                # Submodule symbols exercised via the parent package shim
-                # (e.g. musso.synth.primitives through musso.synth).
-                hits.append(str(test.relative_to(ROOT)))
-    return hits
-
-
 def module_name(path: Path) -> str:
     rel = path.relative_to(SRC)
     if path.name == "__init__.py":
@@ -73,12 +54,10 @@ def main() -> None:
     for module_path in sorted(SRC.rglob("*.py")):
         module = module_name(module_path)
         symbols = public_symbols(module_path)
-        tests = owning_tests(module, symbols)
         rel_path = module_path.relative_to(ROOT).as_posix()
         lines.append(f"## musso.{module} (`{rel_path}`)")
         lines.append("")
         lines.append(f"- Public symbols: {', '.join(symbols) if symbols else '— (stub)'}")
-        lines.append(f"- Tests: {', '.join(tests) if tests else '—'}")
         lines.append("")
     OUT.write_text("\n".join(lines))
     print(f"wrote {OUT.relative_to(ROOT)}")
