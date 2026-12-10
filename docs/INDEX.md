@@ -27,7 +27,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.cli (`src/musso/cli.py`)
 
 - Public symbols: main
-- Tests: tests/test_cli_matrix.py, tests/test_doctor.py, tests/test_r4_cli.py, tests/test_v0_preview.py
+- Tests: tests/test_cli_matrix.py, tests/test_doctor.py, tests/test_parallel.py, tests/test_r4_cli.py, tests/test_v0_preview.py
 
 ## musso.constants (`src/musso/constants.py`)
 
@@ -77,12 +77,12 @@ grep the symbol, or read the section banners in large modules).
 ## musso.sidecar (`src/musso/sidecar.py`)
 
 - Public symbols: Segment, Sidecar, SidecarValidationError, Tonic, TonicCandidate, append_segment, load, load_for_hash, load_or_discard, save, sidecar_path, validate
-- Tests: tests/test_analysis_candidates.py, tests/test_analysis_coarse.py, tests/test_analysis_tonic.py, tests/test_confidence.py, tests/test_fixture_suite.py, tests/test_generic_tier.py, tests/test_grid.py, tests/test_plan.py, tests/test_schedule.py, tests/test_segment_stats.py, tests/test_sidecar.py, tests/test_tempo.py, tests/test_tempo_refine.py
+- Tests: tests/test_analysis_candidates.py, tests/test_analysis_coarse.py, tests/test_analysis_tonic.py, tests/test_confidence.py, tests/test_fixture_suite.py, tests/test_generic_tier.py, tests/test_grid.py, tests/test_parallel.py, tests/test_plan.py, tests/test_schedule.py, tests/test_segment_stats.py, tests/test_sidecar.py, tests/test_tempo.py, tests/test_tempo_refine.py
 
 ## musso.single (`src/musso/single.py`)
 
-- Public symbols: PreparedTrack, SingleTrackError, prepare_track, run_single_track
-- Tests: —
+- Public symbols: PrepareOutcome, PreparedTrack, SingleTrackError, prepare_track, prepare_tracks, run_single_track
+- Tests: tests/test_parallel.py
 
 ## musso.synth (`src/musso/synth/__init__.py`)
 
