@@ -38,7 +38,7 @@ import wave
 from collections.abc import Callable, Generator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TextIO, cast
 
@@ -53,10 +53,12 @@ from musso.analysis import (
     bass_hint_agreement_from_hints,
     confidence_grid,
     contour_voiced_fraction,
+    detect_vocal_led,
     estimate_tempo_from_pcm,
     recall_check,
     refine_tempo,
     segment_candidates,
+    segment_candidates_with_vocal_from_pcm,
     segment_stats,
     store_confidence_grid,
     store_refined_tempo,
@@ -93,7 +95,9 @@ from musso.transcription import (
     contour_from_sidecar,
     contour_to_sidecar,
     postprocess,
+    select_dual_source,
     transcribe,
+    transcribe_rmvpe,
 )
 from musso.transcription import (
     melody_confidence as melody_confidence_score,
@@ -553,6 +557,17 @@ def _build_sidecar(
     coarse = analyze_coarse(pcm, sample_rate=sr)
     key = analyze_tonic_tuning(coarse)
 
+    # Vocal-led producer (#157): when it fires, segment scoring gains the
+    # A2b vocal term and the melody line becomes the dual-source selection.
+    # Pure read of the coarse analysis — silent tracks keep the v1 path.
+    vocal_led = detect_vocal_led(coarse)
+    if vocal_led.fired:
+        report(
+            f"vocal-led track detected (median peak ratio "
+            f"{vocal_led.median_peak_ratio:.3f}); dual-source transcription "
+            f"+ vocal-term segment scoring"
+        )
+
     tonic: Tonic
     tonic_fallback = False
     if key.tonic.tonic_pc is None or key.tonic.mode is None or len(key.tonic.top2) < 2:
@@ -601,7 +616,15 @@ def _build_sidecar(
             "centroid_hz": None,
         }
     else:
-        chosen = store_segment_candidates(sidecar, segment_candidates(coarse))
+        if vocal_led.fired:
+            ranked_vocal = segment_candidates_with_vocal_from_pcm(coarse, pcm, sample_rate=sr)
+            chosen = store_segment_candidates(
+                sidecar,
+                tuple(item.candidate for item in ranked_vocal),
+                presorted=True,
+            )
+        else:
+            chosen = store_segment_candidates(sidecar, segment_candidates(coarse))
         if chosen is None:
             record = sidecar.append_segment(
                 0.0, min(FALLBACK_SEGMENT_S, decoded.duration_s), source="auto"
@@ -631,6 +654,18 @@ def _build_sidecar(
     with _stage(progress, stem, "transcription"):
         _slow_stage_hook()
         transcription = transcribe(chunk, sr)
+        if vocal_led.fired and transcription is not None:
+            # Dual-source selection (#157/#27): BP posteriorgram/stats stay
+            # (DESIGN §7 shared inference); only the note line is replaced
+            # by the selection. RMVPE unavailable -> empty line -> selection
+            # falls back to the BP notes unchanged.
+            rmvpe = transcribe_rmvpe(chunk, sr)
+            rm_notes = () if rmvpe is None else rmvpe.notes
+            selection = select_dual_source(transcription.notes, rm_notes, vocal_led=True)
+            transcription = replace(transcription, notes=selection.notes)
+            report(
+                f"dual-source selection: {selection.source} (agreement {selection.agreement:.3f})"
+            )
 
     bass_agreement: float | None = None
     key_disagreement = False

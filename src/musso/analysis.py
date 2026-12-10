@@ -914,7 +914,10 @@ def chosen_segment(
 
 
 def store_segment_candidates(
-    sidecar: "Sidecar", candidates: tuple[SegmentCandidate, ...]
+    sidecar: "Sidecar",
+    candidates: tuple[SegmentCandidate, ...],
+    *,
+    presorted: bool = False,
 ) -> SegmentCandidate | None:
     """Append top-3 candidates to ``sidecar.segments``; set rank-1 chosen.
 
@@ -922,9 +925,11 @@ def store_segment_candidates(
     user, records — call on a freshly built sidecar per analysis run) and
     writes ``sidecar.chosen["chosen_segment"]`` as the rank-1 candidate's
     plain fields (removed when there are no candidates). Returns the
-    chosen candidate or ``None``.
+    chosen candidate or ``None``. ``presorted=True`` trusts the caller's
+    order instead of re-ranking by base score — for the A2b vocal
+    rescoring (#157), whose rank order exists only in the combined score.
     """
-    ranked = _rank_candidates(candidates)[:MAX_SEGMENT_CANDIDATES]
+    ranked = (candidates if presorted else _rank_candidates(candidates))[:MAX_SEGMENT_CANDIDATES]
     for candidate in ranked:
         sidecar.append_segment(
             candidate.start_s,
@@ -3034,3 +3039,69 @@ def segment_candidates_with_vocal_from_pcm(
         )
         return segment_candidates_with_vocal(analysis, np.empty(0), weight=value)
     return segment_candidates_with_vocal(analysis, contour, weight=value)
+
+
+# --- Vocal-led producer (issue #157; wires A2b + dual-source into the CLI) ---
+#
+# Starter rule, calibrated on the synthetic suites only (P0.2 f01-f10 +
+# long-form L01-L10, #158): per sampled STFT frame, take the two strongest
+# spectral peaks in 100-2000 Hz (A3 helper) and their magnitude ratio
+# p2/p1. Median ratio separates the three synthetic timbres cleanly:
+# harmonic (vocal-like stack) 0.38-0.45, sine 0.01-0.12, pulse 0.69-0.73.
+# The producer fires inside the harmonic band [0.25, 0.55] — mid-band
+# because a sung line over accompaniment is neither a lone partial nor a
+# maximally rich buzz. Calibration owner: post-v1 (#157); revisit-if
+# real-track evidence exists (synthetic timbres are not voices — this is
+# a starter gate, not a vocal detector claim).
+
+__all__ += [
+    "VOCAL_LED_RATIO_MAX",
+    "VOCAL_LED_RATIO_MIN",
+    "VocalLedEstimate",
+    "detect_vocal_led",
+]
+
+VOCAL_LED_RATIO_MIN = 0.25  # starter band, #157 (synthetic separation margins above)
+VOCAL_LED_RATIO_MAX = 0.55  # starter band, #157
+_VOCAL_LED_FRAME_STEP = 16  # sampled STFT frames: every 16th, as probed
+
+
+@dataclass(frozen=True)
+class VocalLedEstimate:
+    """Producer verdict for one track: fired flag + measured median ratio."""
+
+    fired: bool
+    median_peak_ratio: float  # median p2/p1 over sampled frames with >=2 peaks; 0.0 if none
+    frames_sampled: int  # STFT frames examined (every _VOCAL_LED_FRAME_STEP-th)
+
+
+def detect_vocal_led(analysis: CoarseAnalysis) -> VocalLedEstimate:
+    """Classify a whole track as vocal-led from coarse spectral-peak ratios.
+
+    Pure function of the A1 analysis (no model, no audio): samples every
+    ``_VOCAL_LED_FRAME_STEP``-th STFT frame, takes the top-2 peaks via
+    :func:`spectral_peaks`, and fires when the median magnitude ratio
+    ``p2/p1`` lands in [VOCAL_LED_RATIO_MIN, VOCAL_LED_RATIO_MAX]. Frames
+    with fewer than two peaks (or a zero strongest peak) are skipped; no
+    usable frames means not fired with ratio 0.0.
+    """
+    magnitude = analysis.magnitude
+    if magnitude.ndim != 2:
+        raise ValueError(f"magnitude must be 2-D (freqs, frames), got shape {magnitude.shape}")
+    n_frames = int(magnitude.shape[1])
+    ratios: list[float] = []
+    sampled = 0
+    for frame_index in range(0, n_frames, _VOCAL_LED_FRAME_STEP):
+        sampled += 1
+        peaks = spectral_peaks(analysis, frame_index, top_n=2)
+        if len(peaks) < 2 or peaks[0].magnitude <= 0.0:
+            continue
+        ratios.append(float(peaks[1].magnitude / peaks[0].magnitude))
+    if not ratios:
+        return VocalLedEstimate(fired=False, median_peak_ratio=0.0, frames_sampled=sampled)
+    median_ratio = float(np.median(np.asarray(ratios, dtype=np.float64)))
+    return VocalLedEstimate(
+        fired=bool(VOCAL_LED_RATIO_MIN <= median_ratio <= VOCAL_LED_RATIO_MAX),
+        median_peak_ratio=median_ratio,
+        frames_sampled=sampled,
+    )
