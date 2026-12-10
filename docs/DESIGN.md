@@ -308,6 +308,30 @@ sign-offs block any task):
 - RMVPE trigger: BP-only recall <8/10 against the hook gate above →
   RMVPE spike first, before any torch spike (08 C2).
 - Seam/loudness/perf gates per C-05, C-14, V-tasks (#53–#60).
+- V2 (#54) verdict through the production pipeline
+  (`tools/spikes/bench_ref.py`, gates above unchanged): note-F1
+  10/10 PASS, BPM/bar 9/10 PASS (drift fixture f10 the only miss),
+  hook 0/10 FAIL — the C-11 <32 s whole-file rule yields IoU ≈0.25
+  against the 2-bar GT hook, and the A2 search diagnostic finds no
+  candidates (hook repeat 3.4–5.8 s < 8 s min run). The hook miss
+  was routed to V2c (#56); its spikes recorded no fix (top-3
+  salience pick rejected on the oracle bound 0/10, SongFormer
+  rejected license-first, beat_this trigger not met at bar 9/10 —
+  DECISIONS 2026-12-10 V2c lines), so it remains routed-but-
+  unresolved and does not close V2 for V6, which needs a pass or
+  an explicit waiver. Tonic exact
+  4/10, reported separately with no gate.
+- V2b (#55) held-out verdict (`tools/spikes/gen_heldout.py` +
+  `tools/spikes/bench_heldout.py`, #54 gates unchanged): 48
+  generated fixtures (24 cells ×2 — tempo band × major/minor ×
+  sparse/dense × vocal-like/instrumental; seeds 2101–2148, disjoint
+  from primary 1101–1110): note-F1 48/48 PASS (BP 0.581–0.945),
+  BPM/bar 39/48 PASS exactly at the scaled need (9 misses, all
+  instrumental), hook 0/48 FAIL — same C-11 <32 s whole-file cause
+  as V2 (IoU 0.250, search diagnostic none), routed to V2c (#56);
+  V2b ran (not waived), but the hook pass/waiver is still
+  outstanding for V6. Tonic exact 23/48, report-only. BP-on-mix vs
+  BP-on-stem A/B: N/A — no separation source adopted.
 
 ## Legal scope (08 M3)
 
