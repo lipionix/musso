@@ -18,15 +18,56 @@ Maintenance (manual, per version — no release automation yet):
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-10
+
+Phases 4–7 (milestones v0.4.0, v0.5.0, v0.6.0, v1.0.0; issues #29–#60),
+the librosa A1b fallback (#83), and post-v1 work (#152, #153, #157, #158)
+ship together in this release — no intermediate tags were cut after
+0.3.0, so the package still reported 0.3.0 until this bump. The
+intermediate milestones are closed by this release (same
+cross-referencing as 0.3.0 closing work shipped in 0.2.0).
+
 ### Added
 
-- Exact synth primitives S1 (#30): `js_round`, `tri4`, `pulse` (zero-mean),
-  `exp_decay`, `midi_hz`, `bitcrush` in `synth.py`, tested exact against
-  the P0.4 goldens.
+Phase 4 — Synth Engine (#29–#41):
+
 - `SegmentSchedule` interface I1 (#29): frozen `SegmentSchedule` and nested
   dataclasses (`Segment`, `Key`, `Tempo`, `Slot`, `Gains`, `Overrides`,
   `Journal`/`TrackAdded`) with field-path validation and `derive_seed`
-  (`splitmix64` with `NS=0x4D5553534F31`) in `schedule.py`.
+  (`splitmix64` with `NS=0x4D5553534F31`) in `schedule.py`
+- Exact synth primitives S1 (#30): `js_round`, `tri4`, `pulse` (zero-mean),
+  `exp_decay`, `midi_hz`, `bitcrush`, tested exact against the P0.4 goldens;
+  exact LFSR S2 (#31); `SynthState` + LP states S3 (#32); wow + integrated
+  phases S4 (#33); SR parameterisation S4b (#34); synth voices S5 (#35)
+- Range-render core S6 (#36) and seam method S7 (#37); single in-memory
+  loudness meter S8 (#38); SR decision A/B keeps the 22050 Hz default S9
+  (#39); reverb spike S10 (#40) shipped default OFF; JS-vs-musso
+  calibration diff S11 (#41) at 22050 before any SR flip
+
+Phase 5 — Single-Track Slice (#42–#46):
+
+- `plan_track` over `SegmentSchedule` R1 (#42); single-loop render,
+  hook-led default R2 (#43); per-track recall check → rung downgrade on
+  fail R2b (#44); generic tier + 2-D ladder behaviour R3 (#45);
+  single-track CLI path (`musso FILE`, thin slice complete) R4 (#46)
+
+Phase 6 — Collection & CLI (#47–#52):
+
+- Pure collection plan C1 (#47); single-pass continuous collection
+  timeline render C2 (#48); two-pass loudness levelling C3 (#49);
+  outputs + manifest C4 (#50); CLI dispatch + exit semantics C5 (#51);
+  parallel analysis + incremental progress C6 (#52)
+
+Phase 7 — Validation & Freeze (#53–#60):
+
+- Synthetic fixture suite V1 (#53); full reference benchmark (C3 gate)
+  V2 (#54) with pinned verdicts (note-F1/BPM/bar PASS, hook waived);
+  generated held-out set, ≥30 stratified V2b (#55); conditional spikes
+  on V2 miss V2c (#56 — SongFormer rejected license-first, no trial);
+  seam + boundary validation V3 (#57); performance gates on named
+  hardware V4 (#58); long-form metrics check V5 (#59, agent-only);
+  decision review + defaults freeze at V6 (#60)
+
 - Librosa A1b fallback (#83): optional `[analysis]` extra pins
   `librosa==1.0.1`; `analysis_librosa` produces A1 chroma via
   `chroma_stft` under the matched definition (magnitude + L2,
@@ -35,6 +76,28 @@ Maintenance (manual, per version — no release automation yet):
   stays below it due to A1's bin-count bias (#83 evidence), so the
   hand-rolled path remains the runtime default. Default install is
   unchanged and imports without librosa.
+- Vocal-led producer (#157): starter peak-ratio producer wires RMVPE
+  dual-source note selection + the A2b vocal term into the single-track
+  path when it fires; the BP-only v1 path is unchanged otherwise
+- Long-form fixtures + A2 oracle bench (#158): ≥32 s generated fixtures
+  with per-fixture candidate / oracle-IoU reporting; verdict — the hook
+  miss sits in candidate generation, not rank-1 selection (waiver
+  stands, threshold unchanged)
+
+### Changed
+
+- Package version bumped `0.3.0` → `1.0.0` (this PR)
+
+### Removed
+
+- v0 preview path (#153): `src/musso/preview.py` and its tests deleted;
+  the single-track path is the only preview
+
+### Docs
+
+- Agent reading map, evidence-once workflow and converge checklist
+  (#152); repository cleanup and workflow wiring (#117, #119); module
+  INDEX + test-gate wiring (#112)
 
 ## [0.3.0] - 2026-12-06
 
