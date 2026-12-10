@@ -944,9 +944,7 @@ def render_track(
         grid_prefix = f"{result.grid_label} | " if result.grid_label is not None else ""
         print(
             f"{grid_prefix}{HOOK_SKETCH_LABEL} | bus {before_db:.2f} -> {after_db:.2f} LUFS "
-            f"(target {target:.2f}), hiss {hiss_rms_db:.1f} dB re bus RMS, "
-            f"GR {gr_db:.2f} dB, post-crush TP {post_tp_db:.2f} dBTP, "
-            f"seam passed={result.seam.passed}",
+            f"(target {target:.2f}), GR {gr_db:.2f} dB, seam passed={result.seam.passed}",
             file=report,
         )
     return result

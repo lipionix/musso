@@ -44,7 +44,7 @@ that need them, so importing this module stays cheap.
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import numpy as np
 
@@ -319,12 +319,14 @@ def transcribe(
     sr: int,
     *,
     model_path: Path | None = None,
+    report: TextIO | None = None,
 ) -> Transcription | None:
     """Transcribe one mono chunk at 22050 Hz; ``None`` on model failure.
 
     ``model_path`` overrides the vendored model (still sha256-verified
     against the pin); it exists so the bad-path failure mode is testable.
-    Load/inference errors print one stderr line and return ``None``.
+    Load/inference errors print one line to ``report`` (stderr when
+    ``None``) and return ``None``.
     Bad caller input (sample rate, shape, dtype, non-finite samples)
     raises ``TypeError``/``ValueError``.
     """
@@ -366,7 +368,7 @@ def transcribe(
     except _UnexpectedModelShapeError:
         raise
     except Exception as exc:  # load/inference failure: never kill the CLI here
-        print(f"transcription failed: {exc}", file=sys.stderr)
+        print(f"transcription failed: {exc}", file=report if report is not None else sys.stderr)
         return None
 
     if note_frames.shape[0] > 0:
@@ -1041,12 +1043,14 @@ def rmvpe_contour(
     sr: int,
     *,
     model_path: Path | None = None,
+    report: TextIO | None = None,
 ) -> RmvpeContour | None:
     """RMVPE F0 contour for one mono chunk at 22050 Hz; ``None`` on failure.
 
     Median-filtered F0 at 100 fps (0 = unvoiced) plus per-frame voicing
-    (max salience). Model load/inference errors print one stderr line
-    and return ``None``; bad caller input raises, as in ``transcribe``.
+    (max salience). Model load/inference errors print one line to
+    ``report`` (stderr when ``None``) and return ``None``; bad caller
+    input raises, as in ``transcribe``.
     """
     from scipy.signal import resample_poly  # pyright: ignore[reportMissingTypeStubs, reportUnknownVariableType]  # lazy
 
@@ -1073,7 +1077,10 @@ def rmvpe_contour(
     except _UnexpectedModelShapeError:
         raise
     except Exception as exc:  # load/inference failure: never kill the CLI here
-        print(f"rmvpe transcription failed: {exc}", file=sys.stderr)
+        print(
+            f"rmvpe transcription failed: {exc}",
+            file=report if report is not None else sys.stderr,
+        )
         return None
 
     f0_raw, voicing = _rmvpe_decode_f0(salience)
@@ -1200,9 +1207,10 @@ def transcribe_rmvpe(
     sr: int,
     *,
     model_path: Path | None = None,
+    report: TextIO | None = None,
 ) -> RmvpeTranscription | None:
     """RMVPE notes + contour for one mono chunk at 22050 Hz; ``None`` on failure."""
-    contour = rmvpe_contour(pcm_chunk22050, sr, model_path=model_path)
+    contour = rmvpe_contour(pcm_chunk22050, sr, model_path=model_path, report=report)
     if contour is None:
         return None
     return RmvpeTranscription(
@@ -1353,6 +1361,7 @@ def transcribe_dual_source(
     vocal_led: bool,
     bp_model_path: Path | None = None,
     rmvpe_model_path: Path | None = None,
+    report: TextIO | None = None,
 ) -> DualSourceTranscription | None:
     """Run Basic Pitch and RMVPE on one chunk and select per the P0.5 rule.
 
@@ -1360,8 +1369,8 @@ def transcribe_dual_source(
     leaves that line empty and selection falls back to the other.
     Bad caller input raises via the underlying entry points.
     """
-    bp_result = transcribe(pcm_chunk22050, sr, model_path=bp_model_path)
-    rm_result = transcribe_rmvpe(pcm_chunk22050, sr, model_path=rmvpe_model_path)
+    bp_result = transcribe(pcm_chunk22050, sr, model_path=bp_model_path, report=report)
+    rm_result = transcribe_rmvpe(pcm_chunk22050, sr, model_path=rmvpe_model_path, report=report)
     if bp_result is None and rm_result is None:
         return None
     bp_notes = () if bp_result is None else bp_result.notes

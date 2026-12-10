@@ -169,7 +169,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
+from typing import TextIO, cast
 
 from musso.cache import by_pcm_hash_dir, cache_dir
 
@@ -1387,8 +1387,8 @@ def load(path: str | Path) -> Sidecar:
     return Sidecar.from_dict(parsed)
 
 
-def load_or_discard(path: str | Path) -> Sidecar | None:
-    """Load, or discard + warn on stderr and return ``None`` when invalid.
+def load_or_discard(path: str | Path, *, report: TextIO | None = None) -> Sidecar | None:
+    """Load, or discard + warn (stderr when ``report`` is ``None``), else ``None``.
 
     This is the recompute trigger: schema mismatch / invalid content →
     caller recomputes the sidecar from scratch (no migration).
@@ -1396,7 +1396,10 @@ def load_or_discard(path: str | Path) -> Sidecar | None:
     try:
         return load(path)
     except SidecarValidationError as exc:
-        print(f"warning: discarding sidecar {path}: {exc}", file=sys.stderr)
+        print(
+            f"warning: discarding sidecar {path}: {exc}",
+            file=report if report is not None else sys.stderr,
+        )
         return None
 
 
