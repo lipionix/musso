@@ -6,10 +6,17 @@ Owner decisions in GitHub issue #1 (protocol, invariants, glossary) override
 this file where they differ; in particular benchmarks use generated synthetic
 fixtures only (no reference audio, no local corpora).
 
-Every numeric value below is a starter unless marked frozen. Starters carry
-an owner (`TBD:<task>`) and are marked `calibration: P0.8/V2 owns
-tightening` where P0.8 (#8) inventories them and V2 (#54) tightens them
-against the synthetic benchmark. Nothing numeric freezes before fixtures.
+V6 freeze (#60, 2026-12-10): the numeric values below are the v1 defaults,
+audited decision-by-decision against the code constants (grep audit in
+PR #60). P0.8 (#8) inventoried them as starters; V2/V2b/V3/V4/V5 (#54–#59)
+measured them on synthetic fixtures and moved none of them — where a
+benchmark or gate task recorded a different disposition, the frozen text
+below says so explicitly (hook gate waived, V3/C-05 residuals report-only;
+see Benchmarks). Starter pins are therefore confirmed unchanged as v1
+defaults, not re-tuned. The only remaining unpinned items are listed at
+the end of Appendix: Constants with a named owner and revisit trigger;
+nothing else is silently TBD. Post-v1 changes to any frozen default need
+a new issue and a Decision line (forward-only rule in DECISIONS.md).
 
 ## Product and CLI surface
 
@@ -41,9 +48,12 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
   L2 (conflict row C-21 defines rungs). `-o` overrides the file path.
 - Collection (≥2 inputs): one output directory `./<collection>.musso/`
   containing `master.wav` (continuous timeline), one standalone loop per
-  usable track `<stem>.musso[-L1|-L0].wav`, and the manifest
-  `<collection>.musso.json`. Master + loops both produced by default;
-  the master itself requires ≥2 fitted tracks (C-07).
+  usable track at `loops/<stem>.musso[-L1|-L0].wav`, and `manifest.json`
+  inside the same directory (C4/#50 layout, DECISIONS 2026-12-10; this
+  supersedes the earlier flat-layout + `<collection>.musso.json` name).
+  Master + loops both produced by default; the master itself requires
+  ≥2 fitted tracks (C-07). `master.flac` is additionally written iff the
+  staged `master.wav` is ≥100_000_000 bytes (D-01).
 - No-clobber preflight over all targets before rendering; `-f` overwrites
   the set as a group.
 - Delivery: mono 16-bit WAV at 22050 Hz (sample-rate decision row C-30).
@@ -65,16 +75,22 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
    Segment candidates: distinct-repeat count + section structure from the
    coarse chroma; energy dominance and duration-slope penalties dropped;
    edge candidates kept and flagged (05 #3). Top-3 candidates stored in the
-   sidecar; CLI MVP uses rank-1 automatically. Old energy ranking and
+   sidecar; CLI MVP uses rank-1 automatically — frozen at V6: the V2c
+   top-3 salience-pick spike (#56) was rejected on the oracle bound
+   (production candidates are 1 whole-file candidate per fixture, search
+   diagnostic 0/10, so salience pick = baseline 0/10; candidate
+   generation, not rank-1 selection, is the bottleneck) and no
+   production A2-selection change was made. Old energy ranking and
    frame cap: conflict rows C-32/C-20.
 3. **Segment candidates → hook.** 8–32 s spans. Scoring adds a
    vocal-melody self-similarity term **conditionally** (08 C2): loop-based
    beats make instrumental recurrence near-uniform, so repeated sung
    contour is the chorus signal. The vocal term activates only if the
-   RMVPE spike (row D-07) triggers. Cheap lever first (07 §5): the
-   engine may transcribe the top-3 candidates and re-pick by melody
-   salience instead of rank-1; whether salience-pick replaces rank-1 as
-   default is decided by P0.7/V2 benchmark evidence, not at runtime.
+   RMVPE spike (row D-07) triggers; the A2b rescoring functions are
+   production code (weight 1.0, `musso.analysis`) but the v1 CLI path
+   does not call them (see step 7) — frozen at V6. Revisit-if: a
+   vocal-led producer wires the term into the CLI, or candidate
+   generation yields a top-3 with oracle ≥0.5 on ≥32 s fixtures (#56).
 4. **Segment-local stats from the transcription posteriorgram** (08 H4):
    PC histogram, bass root = lowest salient pitch per half-bar, and the
    contour head doubles as the contour-only fallback rung. STFT chroma is
@@ -93,7 +109,10 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
    strongest periodic onset. **Slot = exactly 1 bar.** Unit = 4 bars
    (8 when tempo confidence is low). Chord slots land on bar or half-bar
    boundaries only. `beat_this` spike trigger: >2 of 10 benchmark fixtures
-   with wrong bar length (08 C1) — row D-08.
+   with wrong bar length (08 C1) — row D-08. V6 disposition (#56): not
+   triggered (bar gate 9/10 through the production refined tempo, 1/10
+   wrong ≤ the >2/10 trigger); no torch spike attempted. Revisit-if: a
+   benchmark run shows >2/10 fixtures with wrong bar length.
 7. **Transcription (segment only).** Basic Pitch via vendored ONNX +
    onnxruntime, own inference/postprocess glue (06 #3; vendoring and
    `THIRD_PARTY.md` owned by T2.1/#23). The BP inference on the chosen
@@ -105,20 +124,30 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
    amended by 08 C1/H4): preserve inter-onset intervals; whole-line
    transpose once (per-note octave folding forbidden); register-fold the
    whole line by octaves into the lead register band instead (band
-   numeric limits `TBD:T2.3`); min-gap =
-   fraction of median IOI (starter TBD:P0.8); loop cut at phrase boundary
+   MIDI 69–79, pinned by T2.3/#25 at `musso.transcription.LEAD_BAND_*`,
+   frozen at V6); min-gap =
+   `max(0.03 s, 0.3 × median IOI)` (same pin); loop cut at phrase boundary
    + repetition to fill, never time-stretch; no chord-snapping when
    melody confidence is high (snap contour fallback only). Dual-source:
    RMVPE vocal F0 (08 C2) enters only on its trigger — BP-only recall
    <8/10 on the benchmark → RMVPE before any torch spike; weights fetched
    once, sha256-pinned into the XDG cache, never vendored (361 MB).
+   V6 freeze: the trigger was met at P0.7 (note-F1 1/10 FAIL) and the
+   dual-source line was productionized (#27: `transcribe_dual_source`),
+   but `vocal_led` has no producer yet, so the v1 CLI path transcribes
+   with Basic Pitch only (`musso.single` calls `transcribe()`); RMVPE
+   remains a caller-driven library path, not a CLI default. Revisit-if:
+   a vocal-led classifier/producer is adopted (post-v1/GUI issue set).
+   V2 production evidence is consistent with BP-only: note-F1 10/10
+   PASS and 48/48 PASS on held-out (#54/#55).
 8. **Confidence: 2-D grid** (05 #4), replacing the 1-D ladder and its
    histogram-share gate (row C-21): melody source
    {transcribed | contour | chord-tone} × harmony source
    {fitted | detected | drone} → rung L2 / L1 / L0 (filename suffix +
-   sidecar). No speech gate (rap is a core genre). Thresholds are
-   calibrated on the synthetic benchmark, versioned in the sidecar,
-   starter `TBD:P0.8/V2`. Per-track recall check on the rendered loop vs
+   sidecar). No speech gate (rap is a core genre). Thresholds are the
+   starter block in `musso.analysis` (A6, #22), confirmed as v1 defaults
+   at V6 unchanged, versioned in the sidecar. Per-track recall check on
+   the rendered loop vs
    the source segment downgrades the rung label on failure (07 §6).
 9. **Scheduling.** `SegmentSchedule` is the timeline unit (fields owned by
    I1/#29; includes bus gains {pad, lead, bass, hiss}, `trim_db`,
@@ -126,17 +155,21 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
    no-trim). Loop length: `n × unit`, n chosen for total ≥32 s, closest
    to 64 s. The old exactly-64 s rule is superseded (row C-22). Seed =
    `splitmix64(constant_NS, pcm_hash)`, content-derived only, never
-   set-derived (08 H3; row C-08). Constant `NS` starter `TBD:P0.8`.
+   set-derived (08 H3; row C-08). Constant `NS = 0x4D5553534F31`, frozen
+   by I1 (#29; `musso.schedule.SEED_NS`).
 10. **Collection plan (pure function, no audio).** Camelot-neighbour walk
     (08 H2; row C-09): each next track's target key ∈ {same, relative
     major/minor, ±1 fifth} of the current tail key; shifts are the
     minimal circular shift. Anchor = first expanded input. Ordering =
     greedy nearest-neighbour + 2-opt, anchor fixed at position 0, cost =
-    starter weights (row C-13). Density: generic-tier bells rank-
-    compressed toward the set median (max/min ≤1.8); hook density
-    preserved, extreme caps starter `TBD:P0.8` (row C-01). Register =
+    starter weights (row C-13), confirmed at V6. Density: generic-tier
+    bells rank-compressed toward the set median (max/min ≤1.8, code
+    `musso.plan.GENERIC_DENSITY_MAX_MIN_RATIO`; generic formula applies
+    only above 14 notes/unit, `GENERIC_DENSITY_NOTES_PER_UNIT_CAP`);
+    hook density preserved (row C-01). Register =
     track's own folded centre (row C-03). Outlier rule: post-transpose
-    root-histogram L1 distance > 0.8 (starter `TBD:P0.8`) → standalone
+    root-histogram L1 distance > 0.8 (`musso.plan` starter, confirmed
+    at V6) → standalone
     loop only, `fits:false` + reason, never in the master. Corrupt/
     unusable inputs: `skipped`/`failed` per C-07. Master needs ≥2 fitted
     tracks, else exit 1 (loops still delivered).
@@ -158,14 +191,20 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
     `ebur128=peak=true` (±0.2 LU dev test); deviation >0.3 LU on fixtures
     reopens the ffmpeg-as-meter option. Median-relative levelling, trims
     applied **pre-crush**, offline re-render allowed (cheap); hiss bus
-    excluded from trim normalisation (fixed relative level). Starter
-     clamps: per-track trim ±4 dB, common gain ±6 dB (`TBD:P0.8`,
-     calibration V2). Single-track bus level target (pad+lead bus
-     excl. hiss, 05 #11): numeric target `TBD:P0.8/V2` — no source
-     freezes one (absolute LUFS targeting remains rejected). Gates
-    (starter, `calibration: V2`): inter-file range ≤1.0 LU, adjacent
-    ≤1.0 LU, per-join step ≤1.0 LU post-ramps (row C-05). GR rules are
-    per-path (row C-04).
+    excluded from trim normalisation (fixed relative level). Clamps,
+     confirmed at V6: per-track trim ±4 dB, common gain ±6 dB
+     (`musso.synth.render.LEVEL_*_MAX_DB`, C3/#49). Single-track bus
+     level target (pad+lead/bass bus excl. hiss, R2/#43): −18.0 LUFS
+     integrated (`TARGET_I_LUFS`), confirmed at V6 — note this is the
+     R2 staging target, not an absolute delivery loudness mandate.
+     Production levelling gates (C3/#49): full-set range ≤1.0 LU,
+    adjacent ≤1.0 LU, boundary step ≤3 LU over 3 s windows at every
+    join. The C-05 ≤1.0 LU per-join reading is measured report-only
+    in v1 (V6 waiver, DECISIONS #60; V3/V5 evidence: worst steps
+    2.55 LU / 1.83 LU pass ≤3 and fail ≤1 on 5/10 joins). GR rules are
+    per-path (row C-04): single-track tanh ceiling only; the
+    collection path has no master limiter/tanh (residual true-peak
+    excess is folded into `common_db`, DECISIONS #49).
 13. **Outputs.** Atomic writes (tmp + `os.replace`), last-writer-wins.
     Manifest = ordered `tracks[]` in play order (the event log is a live-
     mode extension, not MVP): per track input/PCM hashes, sidecar ref,
@@ -181,7 +220,10 @@ Outputs (chosen defaults; conflict rows C-06/C-07):
     ≥floor hardware (starter thresholds, `calibration: V4`): warm ≤10 s
     per 5-min track, cold ≤20 s, 10-min track <60 s. Below-floor machines
     record numbers without gating. Process pool 2–4 workers;
-    `intra_op_num_threads=1` per worker (08 LOW).
+    `intra_op_num_threads=1` per worker (08 LOW). V4 (#58) ran these
+    gates in record-only mode below the floor class (warm 5-min median
+    4.465 s ≤10, cold 5.202 s ≤20, 10-min 5.214 s ≤60; 20-track
+    collection recorded with no gate) — thresholds frozen unchanged.
 
 ## Synth (renderer spec; musso-owned)
 
@@ -209,19 +251,33 @@ Frozen timbre fingerprints (deviations only via the named fixes):
   self-goldens freeze (row C-30).
 - **Wow (verbatim).** `1 + 0.0045·sin(2π·0.25t) + 0.0018·sin(2π·1.125t)`
   on all pitches (~±11 cents peak combined).
-- **Pad.** Notes from the per-slot progression; voicing by DP (root
-  MIDI 41–50, prefer 45–50 when jump ≤7 st; upper voices 48–64; minimal
-  movement + leap/wrap penalties). Voice = `tri4·0.65 + pulse(0.25)·0.14`
-  (pulse skipped on root), averaged over notes, through LP 780 Hz ×0.78.
-  Chord changes crossfade the last 1.0 s with cos/sin weights; slot
-  length = 1 bar (C1/C-02), old seconds-grid superseded.
+- **Pad.** Notes from the per-slot progression. V1 voicing is the
+  fixed-window triad pinned by S6 (#36, DECISIONS 2026-12-10): root at
+  the smallest MIDI ≥45 carrying the slot pitch class (45–56), triad
+  intervals by quality family, 7ths from extensions — no DP penalty
+  weights exist in the v1 range render (the DP sketched here earlier
+  was never implemented; revisit-if: a voicing-DP issue is adopted
+  post-v1). Slot timing in the v1 range render tiles the segment span
+  over the total slot bars (`_bar_seconds`, #36 musso-cleanup), not
+  tempo-derived bar seconds; R1 (#42) stores `tempo_bpm` on the
+  schedule, but migrating slot timing to it is not in v1 (revisit-if:
+  same post-v1 issue, with a new self-golden). Voice =
+  `tri4·0.65 + pulse(0.25)·0.14` (pulse skipped on root), averaged over
+  notes, through LP 780 Hz ×0.78. Chord changes crossfade the last
+  1.0 s with cos/sin weights; slot length = 1 bar (C1/C-02), old
+  seconds-grid superseded.
 - **Hook lead (default).** Vinyl lead recipe reused (08 H1): 
   `pulse(duty)·0.56 + tri4·0.22`, attack 8 ms, gated decay
   `tau = max(0.22, dur·0.85)`, release tau 0.075, span dur+0.25 s; echo
   +1.5 steps pulse-only ×0.16 tau 0.14 (echo gating at short IOIs is a
-  starter decision, `TBD:P0.8` — the old bell-echo IOI patch dissolved
+  starter decision — the old bell-echo IOI patch dissolved
   with H1 and does not carry over); through LP
   `2200−300·dutyIdx` dropped toward bed darkness, at bed level, no drums.
+  V6 freeze of the S5 musso-cleanup pins (#35): lead `duty = 0.25` (the
+  Pad pulse duty reused; `dutyIdx` read as that duty), echo step =
+  median IOI of the input notes, and no lead-echo IOI gate is applied
+  in v1 (explicit default, not an omission — carried unpinned-waived
+  with owner post-v1 calibration; bell echo keeps its ≥0.9 s gate).
   Optional transcribed bassline on the vinyl bass voice
   (`tri4·0.65 + tri4(1.5f)·0.16`, LP 440) under the pad.
 - **Bells (generic/L1 tier only).** Ambient bell recipe:
@@ -229,8 +285,10 @@ Frozen timbre fingerprints (deviations only via the named fixes):
   +0.45 s tri-only ×0.28; LP 1800 Hz ×0.65. Density per C-01.
 - **Hiss.** LFSR15 clocked 7500 Hz → LP 2400 ×0.025, one continuous
   stream per render (state-threaded across joins), seeded from the
-  schedule seed (05 #16: seed per schedule; exact derivation
-  `TBD:S2/P0.8`). No added dither anywhere (row D-06).
+  schedule seed (05 #16: seed per schedule; derivation pinned by S5/#35
+  as `splitmix64(SEED_NS, schedule_seed)`, `musso.synth.voices.hiss_seed`
+  — never a shared-fixed seed across tracks; frozen at V6). No added
+  dither anywhere (row D-06).
 - **Reverb.** Default-OFF spike only (bells-only wet 10–15 %, IOI-gated);
   chorus rejected outright (07 §4, unreversed by 08).
 - **Mix chain (order binding).** Pad + lead/bass buses levelled, hiss
@@ -244,10 +302,18 @@ Frozen timbre fingerprints (deviations only via the named fixes):
   (it ghosts/repeats audio and hides a time jump). Master loop: same
   method straddling the master loop point. Seam gate = HF-delta vs
   internal distribution (C3/V3 tasks), not a click detector alone.
-- **Drift/variation.** LP drift ±14 % and hiss-gain ±22 % over the
-  superloop, periods derived from the actual loop length (07 §4), wow/LFSR
-  states continuous — variation never breaks the seam. Deviation budget
-  is a starter constant owned by P0.8.
+- **Drift/variation.** Periods derived from the actual loop length
+  (07 §4), wow/LFSR states continuous — variation never breaks the seam.
+  V6 audit correction: only the periods are wired in v1 — LP drift
+  k=1 cycle/loop and hiss-gain drift at 2k, pinned by R1 (#42,
+  `schedule.DRIFT_CYCLES_PER_LOOP`, `drift_period_samples` /
+  `hiss_drift_period_samples`). The ±14 % LP / ±22 % hiss-gain deviation
+  amplitudes sketched here earlier are **not applied** by the v1 range
+  render (`drift_phase` is carried on `SynthState` but never modulated
+  into any bus; effective deviation 0 %), and no deviation-budget
+  constant exists in code. Carried post-v1 with owner = first post-v1
+  calibration/GUI issue set; revisit-if: a drift-wiring issue is
+  adopted, which must refreeze the S11 self-golden (#41).
 
 Rejected synth paths (do not re-litigate without new evidence): source-
 audio extraction as renderer, whole-song transcription, exact-melody hard
@@ -332,6 +398,51 @@ sign-offs block any task):
   V2b ran (not waived), but the hook pass/waiver is still
   outstanding for V6. Tonic exact 23/48, report-only. BP-on-mix vs
   BP-on-stem A/B: N/A — no separation source adopted.
+- V1 (#53, PR #144) synthetic fixture suite: PASS — 13 generated-audio
+  machinery tests through the real pipeline stages (silence/<6 s
+  refusals, click-track tempo, chord-sequence roots, transcode/retag
+  pairs, 32 s+ candidate sanity). Machinery checks only, no quality
+  claim (per #53 refs).
+- V3 (#57, PR #140) seam/boundary validation on a 640 s fixture master:
+  seam (b) 10/10 PASS, seam (a) absolute 1.0 FS ceiling 10/10 PASS,
+  C3 boundary ≤3 LU 10/10 PASS; internal-p99 clause 7/10 and hiss-band
+  ±1.0 dB 0/10 FAIL as written (hiss measure conflates the designed
+  ≥2 s lead gate before joins; pad+hiss-only control passes ±1.0 dB).
+  Neighbour-key seam fail rate 2/6 vs same-key 1/4 → the >2× C-09
+  signature-revert trigger is NOT met; no revert task created.
+- V4 (#58, PR #150) performance gates: PASS in record-only mode below
+  the floor class (warm 5-min 4.465 s ≤10 s, cold 5.202 s ≤20 s,
+  10-min 5.214 s ≤60 s, all median-of-3; 20-track collection 266.8 s
+  recorded, no gate). No gated misses; no fix tasks created.
+- V5 (#59, PR #143) long-form check on a 1280 s master: PASS under the
+  DECISIONS #59 gate definition — sliding-60s LUFS range 0.165 LU
+  (≤2.0), S7 absolute ceilings at every join/wrap (worst (a) 0.117 FS
+  vs 1.0, worst (b) −47.13 dBFS vs −40), 5× single-loop renders
+  byte-identical. Seam(a) p99 clause, hiss-band ±1 dB and C-05 ≤1.0 LU
+  carried report-only (same findings as V3).
+- V6 (#60) close-out dispositions, in writing: the hook-hit gate
+  (V2 0/10, V2b 0/48, V2c spikes rejected/not-triggered) is WAIVED for
+  the v1 freeze — production A2/C-11 behaviour (rank-1, 8 s min-run,
+  <32 s whole-file) is unchanged; see the waiver Decision line in
+  DECISIONS.md. The V3 residuals (seam(a) internal-p99 clause and the
+  hiss-band ±1 dB measure as definitional gates, and C-05 ≤1.0 LU) are
+  likewise WAIVED/report-only for v1; the production `seam_metrics`
+  definition (both clauses, #37) and the C3 ≤3 LU boundary gate are
+  unchanged. Revisit triggers are named on those Decision lines.
+- V6 non-goals/triggers, frozen for v1 (each row also lives in the
+  conflict table): vinyl mode — phase-2 discrete preset only (D-09);
+  `beat_this` — spike only if >2/10 fixtures get wrong bar length,
+  not triggered at V2 9/10 (D-08, #56); Demucs/RoFormer — no separation
+  source adopted in v1, BP-on-stem A/B owed only if one is adopted
+  (#55); Essentia — only on a key/perf gate miss, none recorded (D-07);
+  SongFormer — rejected license-first, no trial run (#56); mt3 — no
+  trigger met, not in v1 runtime (D-07); FLAC >100 MB — implemented
+  trigger at ≥100_000_000 bytes alongside WAV, not a deferral (D-01,
+  C4/#50); Opus — phase-2 export wrapper only, never default delivery
+  (D-02); synth-stereo — gated spike only, mono is the v1 fingerprint
+  (D-04); tty prompt on low rung — deferred-no, the future GUI owns
+  selection/prompts (D-05); hiss-not-dither — resolved, no TPDF
+  anywhere, hiss is the decorrelator (D-06).
 
 ## Legal scope (08 M3)
 
@@ -341,8 +452,9 @@ recording rights only, not composition rights. No share/upload/
 export-to-third-party features are in scope. Sidecars store transcribed
 melodies (derivative data) in the local XDG cache only. Model weights
 carry attribution duties: Basic Pitch ONNX Apache-2.0 (`THIRD_PARTY.md`,
-T2.1 sole writer); RMVPE if ever fetched — code Apache-2.0, weights
-MIT-tagged — provenance recorded at fetch time, never vendored.
+T2.1 sole writer); RMVPE fetched to the XDG cache under T2.5 (#27) —
+reference code Apache-2.0, weights MIT-tagged — provenance recorded in
+`THIRD_PARTY.md`, never vendored.
 
 ## Conflict table (every 07 §2 item + superseded terms + deferrals)
 
@@ -352,27 +464,27 @@ classified. Owners use task IDs from GitHub issues.
 
 | ID | Item | Chosen value (current) | Superseded / historical | Owner |
 |---|---|---|---|---|
-| C-01 | Generic + hook bell density bands | Generic tier: rank-compressed toward set median, max/min ≤1.8; hook density preserved, extreme caps starter | 5–10/16s (04) vs 6–10/16s (04 notes) — neither frozen | `TBD:P0.8` bands; calibration V2 |
+| C-01 | Generic + hook bell density bands | Generic tier: rank-compressed toward set median, max/min ≤1.8 (`musso.plan.GENERIC_DENSITY_MAX_MIN_RATIO`), generic formula only above 14 notes/unit (`GENERIC_DENSITY_NOTES_PER_UNIT_CAP`); hook density preserved | 5–10/16s (04) vs 6–10/16s (04 notes) — neither frozen | v1 defaults frozen at V6 (#60); caps beyond 14/unit + ratio carried post-v1 (see Appendix unpinned list) |
 | C-02 | Slot durations | **Slot = 1 bar** (unit 4 bars, 8 low-confidence); chord changes on bar/half-bar boundaries | 3.0–5.5 s ratio ≤1.8 (03) and 2.5–6.0 s ratio ≤2 mean 3.6–4.4 s (04) — superseded | resolved by 08 C1 |
 | C-03 | Register rule | Track's own folded centre | Centroid-rank mapping to 70–74 (04 §Pipeline) — superseded (05 #12) | resolved |
-| C-04 | GR / ceiling rules (per path) | Single: tanh ceiling GR ≤1.5 dB flagged. Collection: limiter GR ≤1 dB on ≥90 % segments; excess >2 dB → attenuate + flag, never widen | One-rule-fits-all readings of any single row — superseded | starter; calibration V2 |
-| C-05 | Loudness gates | Range ≤1.0 LU; adjacent ≤1.0 LU; per-join step ≤1.0 LU post-ramps | Adjacent ≤0.7 LU and 3 s boundary step ≤3 LU (04) — superseded loosened/removed (08 H6) | starter; calibration V2 |
-| C-06 | Collection output filenames | `./<collection>.musso/` dir: `master.wav`, `<stem>.musso[-L1\|-L0].wav`, `<collection>.musso.json` manifest inside | Unspecified (07 §2) — now specified | resolved by 08 M8 + this table |
+| C-04 | GR / ceiling rules (per path) | Single: tanh ceiling GR ≤1.5 dB flagged (`GR_MAX_DB`, R2/#43 unit-slope recipe). Collection: **no master limiter/tanh** — median-anchored common gain, residual TP≤−1.0 dBTP excess removed by linear safety attenuation folded into `common_db` within the ±6 dB clamp (C3/#49) | One-rule-fits-all readings of any single row — superseded; earlier collection-limiter wording superseded by DECISIONS #49 | frozen at V6 (#60); revisit-if DECISIONS #49 trigger |
+| C-05 | Loudness gates | Production (C3): range ≤1.0 LU; adjacent ≤1.0 LU; boundary step ≤3 LU (3 s windows). C-05 ≤1.0 LU per-join step: report-only in v1 (waived as a gate at V6) | Adjacent ≤0.7 LU and 3 s boundary step ≤3 LU (04) — superseded loosened/removed (08 H6) | frozen at V6 (#60); revisit-if DECISIONS #49/#60 trigger |
+| C-06 | Collection output filenames | `./<collection>.musso/` dir: `master.wav`, `loops/<stem>.musso[-L1\|-L0].wav`, `manifest.json` inside (C4/#50) | Unspecified (07 §2) — now specified; flat layout + `<collection>.musso.json` name superseded by DECISIONS #50 | resolved by C4 (#50); frozen at V6 |
 | C-07 | skipped / failed semantics | `skipped` = refused pre-analysis (too short/silence/corrupt); `failed` = analysis/render error after acceptance; both warn + manifest reason. Master needs ≥2 fitted; `<2 usable` → batch exit 1 (loops still delivered) | Undefined (07 §2); bare "skip+warn" (04 H) — superseded | resolved |
-| C-08 | Seed derivation | `splitmix64(NS, pcm_hash)` content-only; set-independent | Set-derived shared seed (04 manifest) and file-byte hash identity — superseded (08 H3) | `NS` starter `TBD:P0.8` |
-| C-09 | Collection key strategy | Camelot-neighbour walk vs current tail (same / relative / ±1 fifth); shift ≤±3 st typical | Global locked signature + session lock (04 A, 04 FUTURE §5) — superseded (08 H2). Revert trigger: neighbour-key joins blind-detected >30 % vs same-key <30 % → signature returns via C1 amendment | resolved; trigger owned by V3 |
+| C-08 | Seed derivation | `splitmix64(NS, pcm_hash)` content-only; set-independent (`NS = 0x4D5553534F31`, I1/#29) | Set-derived shared seed (04 manifest) and file-byte hash identity — superseded (08 H3) | frozen by I1 (#29); confirmed at V6 |
+| C-09 | Collection key strategy | Camelot-neighbour walk vs current tail (same / relative / ±1 fifth); shift ≤±3 st typical | Global locked signature + session lock (04 A, 04 FUTURE §5) — superseded (08 H2). Revert trigger: neighbour-key joins fail seam metrics at >2× the same-key rate → signature returns via C1 amendment | resolved; trigger evaluated at V3 (#57): 33 % vs 25 % (V5: 50 % vs 50 %) — NOT met, no revert task; frozen at V6 |
 | C-10 | Hardware floor | Reference class: ≥6 cores, ≥16 GiB RAM; warm = in-process excl. imports/JIT; cold = fresh-process wall | Unnamed floor (07 §2) — now defined as a class | resolved; gates V4 |
 | C-11 | Refuse duration | Refuse <6 s; <32 s input = whole-file segment | <20 s (03) vs <15–20 s (03 ladder) — superseded (08 M2) | resolved |
 | C-12 | Anchor definition | First expanded input in argv order (dirs alpha-sorted inline) | "First input" vs alpha-sort ambiguity (07 §2) — resolved | resolved |
-| C-13 | Ordering cost | Starter: `3·keydist + 1.5·|Δdensity|/3 + 0.5·|Δbrightness|`; ΔLUFS excluded at plan time (not yet measured); keydist = Camelot wheel steps (same 0, neighbour/relative 1) | 04 G weights incl. plan-time LUFS and boundary-root terms — superseded starter (05 #12: weights were invented) | starter `TBD:P0.8`; calibration V2 |
-| C-14 | Perf gates | Warm ≤10 s / cold ≤20 s per 5-min; 10-min <60 s; median-of-3, hardware class named | Ungated thresholds without floor/definition (07 §2) — superseded | starter; calibration V4 |
+| C-13 | Ordering cost | Starter: `3·keydist + 1.5·|Δdensity|/3 + 0.5·|Δbrightness|`; ΔLUFS excluded at plan time (not yet measured); keydist = Camelot wheel steps (same 0, neighbour/relative 1) | 04 G weights incl. plan-time LUFS and boundary-root terms — superseded starter (05 #12: weights were invented) | v1 default frozen at V6 (#60), uncalibrated starter confirmed unchanged |
+| C-14 | Perf gates | Warm ≤10 s / cold ≤20 s per 5-min; 10-min <60 s; median-of-3, hardware class named | Ungated thresholds without floor/definition (07 §2) — superseded | V4 (#58) ran record-only within budget; frozen at V6 |
 | C-15 | Transcode invariance wording | PCM-hash identity: retag/re-encode of same decode → same identity/seed; cross-codec transcodes may differ — stated honestly, cache masks per machine | "Byte-identical" without ISA/identity caveats (03) — superseded wording (08 H3/LOW) | resolved |
 | C-16 | Signature lock timing | No global lock in either mode: batch = walk at plan; live = walk vs current tail at enqueue | Plan-vote (batch) vs first-track (live) lock (07 §2) — superseded by C-09 | resolved |
 | C-17 | Analysis library | **Historical/superseded:** hand-rolled numpy/scipy DSP is the runtime; a dev-parity oracle venv (librosa 1.0.1) may check parity in spikes only (corr ≥0.95 trigger, 06 #2/H5) | "analysis.py (ONLY librosa import)" (03) — superseded (06 #2, 08 H5) | resolved |
 | C-18 | Loudness measurement library | **Historical/superseded:** one in-memory meter (K-weighting + 4× true peak), validated vs ffmpeg ebur128 ±0.2 LU | pyloudnorm (05 stack) and ffmpeg-loudnorm-on-file (06 #5) — both superseded (08 H6) | resolved |
 | C-19 | Render core API | **Historical/superseded:** range render `render(schedule, state, t0, t1)` | render_blocks block iterator, whole-buffer forbidden (04 FUTURE §1) — superseded (08 M1) | resolved |
-| C-20 | Frame-count cap | **Historical/superseded:** 0.5 s aggregated frames (~600 per 5-min track); aggregation cap starter owned by A1 | 9000-frame adaptive cap (03) — superseded; it conflated STFT frames with aggregated frames (05 #8) | `TBD:A1` |
-| C-21 | Confidence gate + ladder | **Historical/superseded:** 2-D confidence grid → rungs L2/L1/L0 | 0.17 histogram-share gate and 1-D ladder (03) — superseded (05 #4) | thresholds `TBD:P0.8/V2` |
+| C-20 | Frame-count cap | **Historical/superseded:** 0.5 s aggregated frames (~600 per 5-min track); aggregation cap pinned by A1 at 2400 (`MAX_AGGREGATED_FRAMES`) | 9000-frame adaptive cap (03) — superseded; it conflated STFT frames with aggregated frames (05 #8) | A1 (#14); confirmed at V6 |
+| C-21 | Confidence gate + ladder | **Historical/superseded:** 2-D confidence grid → rungs L2/L1/L0 | 0.17 histogram-share gate and 1-D ladder (03) — superseded (05 #4) | thresholds are the A6 starter block (#22), frozen as v1 defaults at V6 (#60) |
 | C-22 | Loop length rule | `n × unit` (unit = 4 or 8 bars), total ≥32 s closest to 64 s; collection lengths may differ per track | Exactly 64 s everywhere, multiples of 8 s (04 D) — superseded (08 C1) | resolved |
 | C-23 | Hook voice | Vinyl lead recipe (H1); bells only for generic/L1 tier | Transcribed melody on ambient bells with improvised tau patch (03/05 #2) — superseded (08 H1) | resolved; A/B trigger in H1 |
 | C-24 | Seam method | Minimal M7 method (extend + equal-power blend + truncate, states running) | 80 ms post-crush crossfadePcm (01/03) — superseded, verbatim copy FORBIDDEN (08 M7) | resolved |
@@ -384,14 +496,14 @@ classified. Owners use task IDs from GitHub issues.
 | C-30 | Sample rate | 22050 mono default until listening A/B; calibration diff must run at 22050 before any flip; 44100 = resample_poly upsample if a player needs it | "REPLACE 22050 with 44100" (07 §3) — superseded premature (08 M4) | S9 decision (#39): 22050 pinned; no resample_poly wrapper in v1 |
 | C-31 | Stereo chroma | Mono 22050 decode is the only analysis input; stereo-channel chroma amendment (05 #15) explicitly dropped, not silently (07 §2). Whole-track tonic posterior (the kept half of 05 #15) applies on the mono stream | Stereo chroma pre-mixdown (05 #15) — superseded by 06 mono decode, made explicit here | resolved |
 | C-32 | Hook candidate scoring | Distinct-repeat count + section structure; energy dominance and duration-slope penalties dropped; edge candidates kept and flagged (05 #3) | Energy-rank score + slope penalty + first/last-7% exclusion (03 §Pipeline step 2) — superseded (05 #3) | resolved; calibration V2 |
-| D-01 | FLAC master | Deferral: WAV until master >100 MB, then FLAC (ffmpeg present) is the trigger (08 M8, C4/#50) | — | trigger C4 |
+| D-01 | FLAC master | Implemented trigger (C4/#50): `master.flac` (ffmpeg lossless) additionally written iff staged `master.wav` ≥100_000_000 bytes; decision recorded in manifest. WAV always written | — | frozen at V6 (#60); revisit-if DECISIONS #50 trigger |
 | D-02 | Opus | Phase-2 export wrapper only; never default delivery (07 §4) | — | trigger phase-2 |
 | D-03 | Packaging | `uv tool install --python 3.14` kept; no pipx/AUR/frozen binary in MVP (06 #7) | — | resolved |
 | D-04 | Synth stereo | Demoted to spike (decorrelated hiss + slight bell pan, mono-compat check); mono default fingerprint (07 §3) | — | spike, gated |
 | D-05 | tty prompt on low rung | Deferred to GUI; default NO in CLI. User decision needed before any CLI prompt (07 §6) | Optional tty prompt (07 §6 proposal) — deferred-no | GUI issue set |
 | D-06 | Dither | **Hiss-not-dither:** no TPDF anywhere; hiss (several LSB rms at 10-bit) is the decorrelator; truncation-tones trigger adds hiss, not dither (08 M5) | "+1-LSB TPDF dither" (05 #11) — superseded | resolved |
-| D-07 | RMVPE / Demucs / RoFormer / Essentia / SongFormer / mt3 spikes | All gated spikes with named triggers (08 C2/component table); none in MVP runtime. RMVPE first on BP recall miss; Essentia only on key/perf gate miss (+3.14 already resolved, no bump event) | — | triggers per 08 table |
-| D-08 | beat_this | Spike only if >2/10 fixtures get wrong bar length (08 C1); torch tax otherwise unjustified | — | trigger V2 |
+| D-07 | RMVPE / Demucs / RoFormer / Essentia / SongFormer / mt3 spikes | RMVPE: trigger met at P0.7, productionized (#27) as a caller-driven library path; not wired into the v1 CLI (BP-only there, no `vocal_led` producer). SongFormer: REJECTED license-first, no trial (#56). Demucs/RoFormer: no separation source adopted; stem A/B owed only if one is adopted (#55). Essentia: only on key/perf gate miss — none recorded. mt3: no trigger met. None are v1 CLI defaults beyond the RMVPE library path | — | frozen at V6 (#60); triggers per row above |
+| D-08 | beat_this | Spike only if >2/10 fixtures get wrong bar length (08 C1); torch tax otherwise unjustified. V2c disposition (#56): NOT TRIGGERED (bar 9/10 PASS) | — | trigger recorded at V6 (#60); revisit-if a benchmark shows >2/10 wrong bar length |
 | D-09 | Vinyl mode | Phase-2 discrete preset (9-bit crush, its wow), no extraction rendering, no recognizability slider (03 phase order, kept) | — | phase-2 |
 
 ## Appendix: Camelot wheel (P0.1-owned; consumed by C1/#47)
@@ -422,24 +534,29 @@ of the formula — neighbour targets never need the full range.
 
 ## Appendix: Constants (P0.8 inventory)
 
-Inventory only — this appendix pins ownership, not calibration. Every row:
-value | source | calibration owner. `starter` = numeric value exists but no
-benchmark evidence yet; `frozen` = recipe/model-derived, changes only via a
-named Decision; `unpinned` = no numeric value exists anywhere yet — the named
-task must pin it before use, never invent it mid-task. Default owner: V2
-tightens against the synthetic benchmark, V6 freezes defaults. Where DESIGN
-or the owning task names a different calibrator, that name wins. Superseded
-historical values in the conflict table (C-02 slot seconds, C-20 9000-frame
-cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
+Inventory plus V6 freeze record. Every row: value | source | calibration
+owner. `starter` = numeric value exists but no benchmark evidence yet;
+`frozen` = recipe/model-derived, changes only via a named Decision;
+`unpinned` = no numeric value exists anywhere yet — the named owner must
+pin it before use, never invent it mid-task. V6 (#60) audited every row
+against the code constants: starter pins are confirmed unchanged as the
+v1 defaults (V2–V5 measured them and moved none), `V2/V6` owners below
+read as "frozen at V6; revisit only via a post-v1 calibration issue +
+Decision". Rows corrected at V6 to match governing Decisions/code are
+marked in their Value text. Superseded historical values in the conflict
+table (C-02 slot seconds, C-20 9000-frame cap, C-21 0.17 histogram gate)
+are not re-inventoried as live constants.
 
 ### A1–A3: decode-facing analysis
 
 | Constant | Value | Source | Calibration owner |
 |---|---|---|---|
 | Analysis sample rate | 22050 Hz, mono (synth SR parameterised separately, S4b) | DESIGN §1/§2; #14, #34 | V2/V6 |
+| Refuse duration (decode) | refuse inputs <6 s (`musso.decode.MIN_DURATION_S = 6.0`), exit 1 / `skipped` | #46; DESIGN C-11 | frozen |
+| Silence gate (decode) | pre-decode RMS gate: refuse near-digital silence at <−60 dBFS (`musso.decode.SILENCE_RMS_DBFS`), exit 1 / `skipped` | #46 (V1 suite #53); DESIGN §1 | frozen at V6 (#60) |
 | STFT call | `scipy.signal.stft(pcm, fs=22050, window="hann", nperseg=4096, noverlap=3072, boundary=None, padded=False)` (hop 1024) — frozen recipe | #14 exact call; DESIGN §2 | V6 |
 | Chroma mapping | sum magnitude over bins mapped MIDI 21–108 → pitch class, per-frame L2-normalised, output UNMAPPED pc bins (tuning applied in A5) — frozen | #14 | V6 |
-| Aggregation | mean over frames → 0.5 s frames; cap ~2400 aggregated frames by growing the aggregation window for very long files, logged — starter cap | #14; DESIGN C-20 (`TBD:A1`) | V2/V6 |
+| Aggregation | mean over frames → 0.5 s frames; cap 2400 aggregated frames (`MAX_AGGREGATED_FRAMES`) by growing the aggregation window for very long files, logged — starter cap confirmed at V6 | #14; DESIGN C-20 | frozen at V6 (#60) |
 | Spectral flatness | geometric/arithmetic mean of power over 50–8000 Hz, diagnostic only (not a penalty until calibrated) | #14 | V2/V6 |
 | Spectral centroid | magnitude-weighted mean freq per frame, averaged over candidate window → sidecar `segments.centroid_hz` | #14 | V2/V6 |
 | A1 acceptance gates | argmax pc correct ≥95% of 0.5 s frames; 5-min fixture stage wall-time median-of-3 <2 s (record-only below hardware floor) — test gates | #14 | V2 |
@@ -486,10 +603,10 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | Preset progressions (transition prior only) | minor [1,6,3,7], major [6,4,1,5], Andalusian [1,♭7,♭6,5] (scale degrees) | #19 | V2/V6 |
 | Transition prior matrix | same-root 0.6 / diatonic neighbour 0.3 / other 0.1 — starter | #19 (P0.8 owns) | V2/V6 |
 | Chromatic override margin | bass salience margin >0.15 overrides prior — starter | #19 (P0.8 owns) | V2/V6 |
-| Bassline extraction | lowest salient BP notes sustained ≥0.5 bar per slot → bassline notes or None | #19 | V2/V6 |
+| Bassline extraction | lowest salient BP notes (salience ≥0.5× slot max, `BASS_SALIENCE_REL_THRESHOLD` code pin) sustained ≥0.5 bar per slot → bassline notes or None | #19 | V2/V6 |
 | A5 acceptance gate | synthetic Am–F–C–G → roots correct ≥3/4 slots — test gate | #19 | V2 |
 | Confidence grid mapping | 9-cell table frozen: transcribed+fitted→L2, transcribed+detected→L2, transcribed+drone→L1, contour+fitted→L2, contour+detected→L2, contour+drone→L1, chord-tone+fitted→L1, chord-tone+detected→L1, chord-tone+drone→L0; filename L2 no suffix, L1 `-L1`, L0 `-L0` — frozen (V6 may re-tune thresholds, not remap cells, without a Decision) | #22; DESIGN C-21 | V6 |
-| Grid thresholds | starter constants in `musso.analysis` A6 section (one block, calibration `TBD:P0.8/V2`): melody transcribed ≥0.50, contour voiced ≥0.30, tonic fitted ≥0.15 / detected ≥0.05, bass agreement fitted ≥0.75 / detected ≥0.50, tuning flag \|cents\| ≥25, tempo flag <0.30 | #22; DESIGN §8 | V2/V6 |
+| Grid thresholds | starter constants in `musso.analysis` A6 section (one block), confirmed as v1 defaults at V6 unchanged: melody transcribed ≥0.50, contour voiced ≥0.30, tonic fitted ≥0.15 / detected ≥0.05, bass agreement fitted ≥0.75 / detected ≥0.50, tuning flag \|cents\| ≥25, tempo flag <0.30 | #22; DESIGN §8 | frozen at V6 (#60) |
 | Speech-like test spec | IOI pattern 80–180 ms with clear pitch classes on a beat grid must not auto-L0 — test fixture only, not a runtime gate | #22 acceptance | V2 |
 
 ### T2.x: transcription (Basic Pitch) + RMVPE conditionals
@@ -503,18 +620,18 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | BP onset threshold | 0.5 — frozen wheel default | wheel `inference.py:417` (also :500 `predict2` path) | V6 |
 | BP frame threshold | 0.3 — frozen wheel default | wheel `inference.py:418` | V6 |
 | BP minimum note length | 127.70 ms (= 11 frames at 86 fps) — frozen wheel default | wheel `inference.py:419,452` | V6 |
-| BP melodia trick | wheel `predict` default `True`; T2.2 ports contour handling verbatim and records its choice (P0.7 spike glue did NOT use it) — starter decision owed by T2.2 | wheel `inference.py:423` | V6 |
+| BP melodia trick | `True` (wheel `predict` default) — pinned by T2.2/#24 as `MELODIA_TRICK = True` in `musso.transcription` (P0.7 spike glue did NOT use it; production does) | wheel `inference.py:423`; #24 | frozen (wheel default) |
 | ORT threads | `intra_op_num_threads` 1 (worker and CLI) — frozen policy | #24; DESIGN §14 | V6 |
 | T2.2 acceptance recall | ≥90% pitch-class recall on generated-note fixture (onset ±50 ms); below → recorded-recall + blocked-spike, never threshold-tuned — test gate | #24 | V2 |
-| Lead register fold band | whole-line transpose ONCE into MIDI 69–79, minimising total movement; per-note folding forbidden — starter band | #25; DESIGN §7 (`TBD:T2.3` there) | V2/V6 |
+| Lead register fold band | whole-line transpose ONCE into MIDI 69–79 (`LEAD_BAND_LOW/HIGH_MIDI`), minimising total movement; per-note folding forbidden — starter band confirmed at V6 | #25; DESIGN §7 | frozen at V6 (#60) |
 | Min-gap rule | `max(0.03, 0.3 × median IOI)` seconds, NO upper cap (old 0.35 s cap banned) — starter | #25 | V2/V6 |
 | T2.3 acceptance | fast 16ths @140 bpm: ≥80% notes kept — test gate | #25 | V2 |
 | T2.4 golden tolerance | onset ±50 ms, pitch EXACT, count abs diff ≤ max(1, ceil(0.10 × golden_count)) — test tolerance, frozen | #26 | V6 |
-| Melody confidence formula | duration-weighted mean note conf × line-coverage (notes time / segment time) × dominant-line share — starter formula, definitions pinned in `transcription.melody_confidence` docstring (mean/share over dominant line vs all notes; coverage = dominant union time clipped to segment); no further numeric constants pinned, grid thresholds stay `#22 TBD:P0.8/V2` | #28 | V2/V6 |
+| Melody confidence formula | duration-weighted mean note conf × line-coverage (notes time / segment time) × dominant-line share — starter formula, definitions pinned in `transcription.melody_confidence` docstring (mean/share over dominant line vs all notes; coverage = dominant union time clipped to segment); no further numeric constants pinned, grid thresholds frozen at V6 (#60) | #28 | frozen at V6 (#60) |
 | Contour persistence | f0 per frame rounded to 1 decimal Hz + voiced flag (~86 fps × 32 s ≈ 2.8k values) — frozen format | #28 | V6 |
 | Contour voiced rule | frame voiced iff BP posteriorgram frame max ≥ `CONTOUR_VOICED_THRESHOLD` = wheel `FRAME_THRESHOLD` 0.3 (`inference.py:418` scale borrowed for contour head) — starter, rationale in `transcription.contour_to_sidecar` | #28 | V2/V6 |
-| RMVPE spike segmentation (P0.5) | split at pitch jumps ≥0.7 st, min note dur 80 ms; median-filter width — unpinned (spike records it) — starter | #6 | V2/V6 |
-| RMVPE weights (P0.5/T2.5) | ~361 MB to XDG cache `~/.cache/musso/models/rmvpe.onnx`, NEVER repo; exact URL/sha256/size recorded at fetch (HF `lj1995/VoiceConversionWebUI`) — frozen path, CONDITIONAL on trigger | #6, #27 | V6 |
+| RMVPE spike segmentation (P0.5) | split at pitch jumps ≥0.7 st, min note dur 80 ms, median-filter half-width 2 (`RMVPE_MEDIAN_HALF_WIDTH`, pinned at productionization) — starter pins confirmed at V6 | #6, #27 | frozen at V6 (#60) |
+| RMVPE weights (P0.5/T2.5) | 361688443 bytes to XDG cache `~/.cache/musso/models/rmvpe.onnx`, NEVER repo; sha256 `5370e71a…660fd` (full value in `musso.transcription.RMVPE_MODEL_SHA256` + THIRD_PARTY.md), source HF `lj1995/VoiceConversionWebUI` — frozen path; trigger met (#6), productionized (#27), not CLI-wired in v1 (see §7) | #6, #27 | frozen |
 | RMVPE trigger | BP-only hook recall <ceil(0.8n) OR note-F1 gate fails on P0.7/P0.2 fixtures; P0.7 result: hook 9/10 PASS, note-F1 1/10 FAIL → trigger MET | #6; PR #66 (P0.7) | V6 |
 | T2.5 promotion gates | hook IoU≥0.5 ≥ceil(0.8n); pitch-class F1≥0.5 ≥ceil(0.7n); BPM ±2% ≥ceil(0.8n); bar ±2%; vocal-like fixture recall ≥80% pitch-class (onset ±50 ms) — test gates, CONDITIONAL | #27 | V2 |
 
@@ -540,13 +657,13 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 
 | Constant | Value | Source | Calibration owner |
 |---|---|---|---|
-| Pad voicing DP | root MIDI 41–50, prefer 45–50 when jump ≤7 st; upper voices 48–64; minimal movement + leap/wrap penalties — frozen recipe (penalty weights unpinned in task text) | DESIGN Synth Pad; #35 | V2/V6 |
+| Pad voicing | **V6 correction to code/#36:** fixed-window triad — root = smallest MIDI ≥45 with the slot pc (45–56), quality-family intervals, extensions for 7ths (`_slot_chord_midis`). No DP / penalty weights in v1 (the DP recipe sketched in earlier text was never implemented) | #36 (DECISIONS); #35 | frozen at V6 (#60) as implemented |
 | Pad voice | `tri4·0.65 + pulse(0.25)·0.14` (pulse skipped on root), averaged over notes, LP 780 Hz ×0.78; chord crossfade last 1.0 s, cos/sin weights; phases advance only while weight >0.001 — frozen | DESIGN Synth; #35 | V6 |
-| Lead voice (hook) | `pulse(duty)·0.56 + tri4·0.22`; attack 8 ms; gated decay `tau = max(0.22, dur·0.85)`; release tau 0.075; span dur+0.25 s; echo +1.5 steps pulse-only ×0.16 tau 0.14; LP `(2200 − 300·dutyIdx)` ×0.6 scaled by `lead_darkness` — frozen, except echo gating at short IOIs — unpinned (`TBD:P0.8` starter owed) | DESIGN Synth Hook lead; #35 | V2/V6 |
+| Lead voice (hook) | `pulse(duty)·0.56 + tri4·0.22`; attack 8 ms; gated decay `tau = max(0.22, dur·0.85)`; release tau 0.075; span dur+0.25 s; echo +1.5 steps pulse-only ×0.16 tau 0.14; LP `(2200 − 300·dutyIdx)` ×0.6 scaled by `lead_darkness` — frozen. V6 pins for the formerly unpinned choices (#35 musso-cleanup): `duty = dutyIdx = 0.25`, echo step = median IOI, and **no lead-echo IOI gate in v1** (explicit waived default; owner post-v1 calibration) | DESIGN Synth Hook lead; #35 | frozen at V6 (#60) except lead-echo IOI gate (carried, see unpinned list) |
 | Lead darkness | schedule field ∈ [0.3..1.0] (declared 0..1 in I1), default 0.6; A/B at {0.4, 0.6, 1.0} numeric table; V6 confirms default — starter | #35; #29 | V6 |
 | Bass voice | `tri4·0.65 + tri4(1.5f)·0.16`, LP 440 Hz — frozen | DESIGN Synth; #35 | V6 |
 | Bell voice (generic/L1 only) | `tri4·0.7 + pulse(0.125)·0.2`; attack 15 ms; tau 0.42; span 1.8 s; echo +0.45 s tri-only ×0.28; LP 1800 Hz ×0.65; echo suppressed when IOI <0.9 s — frozen | DESIGN Synth Bells; #35 | V6 |
-| Hiss bus | LFSR15 @7500 Hz → LP 2400 Hz ×0.025, one continuous state-threaded stream per render, seeded from schedule seed (exact derivation unpinned — `TBD:S2`; never shared-fixed 7331 across tracks) | DESIGN Synth Hiss; #35 | V2/V6 |
+| Hiss bus | LFSR15 @7500 Hz → LP 2400 Hz ×0.025, one continuous state-threaded stream per render, seeded `splitmix64(SEED_NS, schedule_seed)` (#35 pin, `hiss_seed`); never shared-fixed 7331 across tracks | DESIGN Synth Hiss; #35 | frozen at V6 (#60) |
 | Voice acceptance | isolated voice: no NaN, peak <1.0 pre-crush; RMS rel. error ≤1% and peak abs diff ≤1e-3 vs `voice_refs.json` — test gates | #35 | V2 |
 
 ### S6–S11: range render, seam, loudness meter core, SR/reverb/calibration
@@ -564,7 +681,7 @@ cap, C-21 0.17 histogram gate) are not re-inventoried as live constants.
 | Loudness analytic gate | −20 dBFS 1 kHz sine → ≈−23 LUFS ±0.3 LU — test gate | #38 | V2 |
 | ffmpeg cross-check | integrated ±0.2 LU / true-peak ±0.3 dB vs `ebur128=peak=true`; deviation >0.3 LU on fixtures reopens ffmpeg-as-meter Decision — starter tolerances | #38; DESIGN §12 | V2/V6 |
 | GR definition | tanh-ceiling gain reduction = (peak dBFS before waveshaper − after), reported per render — frozen definition | #38 | V6 |
-| GR ceilings | single-track tanh GR ≤1.5 dB (flagged); collection limiter GR ≤1 dB on ≥90% of segments, excess >2 dB → attenuate + flag — starter | DESIGN C-04; #43 | V2/V6 |
+| GR ceilings | single-track tanh GR ≤1.5 dB (flagged). Collection: no master limiter/tanh — residual TP excess attenuates linearly folded into `common_db` (C3/#49); standalone loops keep the R2 tanh path only. **V6 correction:** earlier collection-limiter wording superseded by DECISIONS #49 | DESIGN C-04; #43, #49 | frozen at V6 (#60) |
 | SR decision rule (S9) | ship SR flips from 22050 only if a numeric gate (alias ≤−40 dB, seam, wall-time median-of-3) FAILS at 22050 while passing at 44100; S11 calibration at 22050 first — frozen rule; #39 outcome: no flip, 22050 pinned | #39; DESIGN C-30 | V6 |
 | Reverb spike (S10) | Freeverb-style 8 combs + 4 allpasses, bells/lead only; wet ≤15%, schedule default 0.0; IOI-gated (scaled down <0.9 s); cyclic pre-roll ≤−20 dB rel. direct onset — starter spike bounds, default OFF | #40; DESIGN Synth Reverb | V2/V6 |
 | Calibration diff (S11) | fixture render @22050 twice → byte-identical int16; self-golden sha256 frozen — frozen procedure | #41 | V6 |
@@ -593,7 +710,7 @@ relative gate; `L = −0.691 + 10·log10(mean of kept z_j)`.
 | Register centre | median MIDI of folded melody (A3 tonic register fallback) — frozen definition | #42; DESIGN C-03 | V6 |
 | Breath gap | last IOI gap of phrase reused at unit boundary — frozen rule | #42 | V6 |
 | Drift periods | derived from actual loop length, integer cycles: LP drift k cycles/loop, hiss 2k; k=1 pinned starter by R1 (#42, schedule.DRIFT_CYCLES_PER_LOOP) | #42; DESIGN Synth Drift | V2/V6 |
-| Deviation budget | — unpinned: DESIGN assigns a starter constant to P0.8 but no numeric value exists in any task — gap flagged for S5/R1 to pin | DESIGN Synth Drift | V2/V6 |
+| Deviation budget | — NOT WIRED in v1 (V6 audit): periods frozen (LP k=1 cycle/loop, hiss 2k, #42), but the ±14 %/±22 % amplitudes are never applied by the range render (effective 0 %); no code constant exists. Carried post-v1, owner = first post-v1 calibration/GUI issue set; wiring requires a new S11 self-golden | DESIGN Synth Drift; #42 | carried (waived for v1, DECISIONS #60) |
 | TARGET_I_LUFS | −18.0 LUFS integrated, pad+lead/bass bus EXCLUDING hiss — starter | #43 (P0.8 owns tuning) | V2/V6 |
 | Hiss relative level | fixed −30 dB re bus RMS (schedule hiss gain default) — starter | #43 | V2/V6 |
 | True-peak anchor | TP ≤−1.0 dBTP post-finalize — starter | #43; #49 | V2/V6 |
@@ -612,13 +729,13 @@ relative gate; `L = −0.691 + 10·log10(mean of kept z_j)`.
 | Transpose shift formula | `((target_pc − current_pc + 6) mod 12) − 6`, range −6..+5 st; constructed-case acceptance ≤3 st — frozen formula | #47 | V6 |
 | Ordering cost | `3·keydist + 1.5·\|Δdensity\|/3 + 0.5·Δbrightness\|` (ΔLUFS excluded at plan time) — starter, uncalibrated | #47; DESIGN C-13 | V2/V6 |
 | Density compression | generic tier rank-compressed toward set median, max/min ≤1.8; hook density preserved; generic formula applies only above 14 notes/unit — starter cap | #47; DESIGN C-01 | V2/V6 |
-| Density extreme caps | — unpinned beyond the 14 notes/unit cap and ≤1.8 ratio (`TBD:P0.8` bands) | DESIGN C-01 | V2/V6 |
+| Density extreme caps | — unpinned beyond the 14 notes/unit cap and ≤1.8 ratio; carried post-v1 (no v1 code path consumes values beyond those two caps) | DESIGN C-01 | post-v1 calibration (owner/trigger in unpinned list below) |
 | Outlier rule | post-transpose root-histogram L1 distance >0.8 → standalone-only (`fits:false` + reason) — starter | #47; DESIGN §10 | V2/V6 |
 | Join treatment (C2) | joins at bar boundaries; chord morph 1 s (same-key); mode/key-distance joins add −6 dB pad dip at midpoint; lead/bells gated ≥2 s before a join; gain ramps pre-crush — starter | #48; DESIGN §11 | V2/V6 |
-| Chord-morph duration at joins | 1 s starter vs bar-proportional — unpinned choice owned by C2 (`TBD:C2`) | DESIGN §11 | V2/V6 |
+| Chord-morph duration at joins | 1 s pinned by C2 (`JOIN_MORPH_S = PAD_MORPH_S = 1.0`, appended next-track slot reusing the ordinary pad morph) | #48; DESIGN §11 | frozen at V6 (#60) |
 | Levelling trims (C3) | per-track trim `clamp(median − I_i, ±4 dB)`; common gain `clamp(−1 − medianTP, ±6 dB)` — starter clamps | #49; DESIGN §12 | V2/V6 |
-| Levelling gates (C3) | adjacent per-track diffs ≤1.0 LU; full-set range ≤1.0 LU; boundary step (LUFS over [join−3 s, join] vs [join, join+3 s]) ≤3 LU at every join — starter. NOTE conflict: DESIGN C-05 chosen row caps per-join step ≤1.0 LU post-ramps; V2/V6 must reconcile C3's ≤3 LU boundary measure with C-05 | #49; DESIGN C-05 | V2/V6 |
-| FLAC trigger (C4) | if `master.wav` ≥100 MB, ALSO write `master.flac` (ffmpeg lossless) | #50; DESIGN D-01 | V6 |
+| Levelling gates (C3) | adjacent per-track diffs ≤1.0 LU; full-set range ≤1.0 LU; boundary step (LUFS over [join−3 s, join] vs [join, join+3 s]) ≤3 LU at every join — production gates, frozen at V6. C-05 ≤1.0 LU per-join reading: report-only in v1 (reconciled at V6 as waived gate, DECISIONS #60; evidence #57/#59 worst steps 2.55/1.83 LU) | #49; DESIGN C-05 | frozen at V6 (#60) |
+| FLAC trigger (C4) | if staged `master.wav` ≥100_000_000 bytes, ALSO write `master.flac` (ffmpeg lossless); WAV always written; decision in manifest | #50; DESIGN D-01 | frozen |
 | Manifest gain | `gain_db = trim_db + common_db` — frozen definition | #50; DESIGN §13 | V6 |
 | Exit codes (C5) | 0 rendered / 1 runtime or refusal / 2 usage (`-o` with ≥2 inputs); KeyboardInterrupt → 130 — frozen | #51; DESIGN Product | V6 |
 | Parallel workers (C6) | `min(4, cpu−1)` workers; ORT threads 1/worker; heartbeat stderr line ≥ every 2 s per track — starter | #52; DESIGN §14 | V2/V6 |
@@ -676,12 +793,19 @@ Calibration owner: V6 (published constants, not tuned).
 | Bb | minor | 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17, 6.33, 2.68 |
 | B | minor | 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17, 6.33 |
 
-Unpinned gaps carried forward (named owner must pin before use): A6 grid
-thresholds (V2), lead-echo IOI cutoff (S5), hiss seed derivation (S2),
-deviation budget (R1/S5), join
-morph duration choice (C2), density extreme caps beyond 14 notes/unit
-+C-01 ratio (V2). The C3 ≤3 LU boundary gate vs C-05 ≤1.0 LU per-join
-step conflict is flagged in the C3 row for V2/V6 reconciliation.
+V6 freeze (#60) disposition of the formerly unpinned gaps — closed as
+v1 defaults (value in code, confirmed unchanged): A6 grid thresholds
+(A6 row above), hiss seed derivation (S5 pin), join morph duration
+(C2 pin, 1 s). Carried post-v1 with named owner + trigger (no v1 code
+path consumes them, so nothing ships on an invented value): lead-echo
+IOI cutoff (v1 default = no gate applied; owner post-v1 calibration,
+trigger = calibration evidence for a gate), deviation budget/amplitudes
+(v1 effective 0 %; owner first post-v1 calibration/GUI issue set,
+trigger = drift-wiring issue + new self-golden), density extreme caps
+beyond the 14 notes/unit cap and ≤1.8 ratio (owner post-v1 calibration,
+trigger = benchmark evidence on generic-tier density). The C3 ≤3 LU
+production boundary gate vs C-05 ≤1.0 LU conflict is reconciled at V6
+as a waived/report-only C-05 reading (DECISIONS #60; C3 row above).
 
 
 ## Glossary (binding; mirrors issue #1)
@@ -704,10 +828,13 @@ step conflict is flagged in the C3 row for V2/V6 reconciliation.
 ## Open calibration inventory (no silent TBDs)
 
 All starter/frozen/unpinned constants are inventoried in Appendix:
-Constants (P0.8) above, each with its calibration owner (default V2
-tightens, V6 freezes). The still-unpinned gaps are listed at the end of
-that appendix with their named owners; a value without an owner is a
-spec bug — file it against P0.8, never invent it mid-task.
+Constants (P0.8) above, each with its calibration owner. As of the V6
+freeze (#60) every starter pin is confirmed as the v1 default and the
+only still-unpinned items are the three carried gaps at the end of that
+appendix (lead-echo IOI cutoff, deviation amplitudes, density extreme
+caps beyond 14/unit + ≤1.8), each with a named post-v1 owner and
+trigger; none is consumed by a v1 code path. A value without an owner
+is a spec bug — file it against P0.8, never invent it mid-task.
 
 ## Appendix: Sidecar field registry (F4b/#13)
 
