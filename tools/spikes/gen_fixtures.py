@@ -35,6 +35,13 @@ class Spec:
     wave_kind: str  # "harmonic" | "sine" | "pulse"
     seed: int
     drift: bool = False
+    # Melody density (V2b held-out, #55). "standard" keeps the P0.2
+    # fixtures byte-identical; held-out specs use "sparse" / "dense".
+    texture: str = "standard"
+
+
+# Per-8th-slot melody rest probability by texture (melody_bars).
+TEXTURE_SKIP = {"sparse": 0.55, "standard": 0.25, "dense": 0.05}
 
 
 SPECS = [
@@ -89,6 +96,9 @@ def bass_midi(root: int) -> int:
 
 def melody_bars(spec: Spec) -> list[list[tuple[float, float, int]]]:
     """Per-bar (beat_offset, duration_beats, midi); bars 6-7 repeat the hook (bars 4-5)."""
+    if spec.texture not in TEXTURE_SKIP:
+        raise ValueError(f"texture: need one of {sorted(TEXTURE_SKIP)}, got {spec.texture!r}")
+    skip_p = TEXTURE_SKIP[spec.texture]
     rng = np.random.default_rng(spec.seed)
     scale = MAJOR if spec.mode == "major" else MINOR
     degree = 7
@@ -97,7 +107,7 @@ def melody_bars(spec: Spec) -> list[list[tuple[float, float, int]]]:
         events: list[tuple[float, float, int]] = []
         slot = 0
         while slot < 8:
-            if rng.random() < 0.25:
+            if rng.random() < skip_p:
                 slot += 1
                 continue
             length = 1 if rng.random() < 0.7 else 2
@@ -207,6 +217,7 @@ def main() -> int:
             "style": spec.style,
             "wave": spec.wave_kind,
             "seed": spec.seed,
+            "texture": spec.texture,
             "tempo_drift": spec.drift,
             "duration_s": round(beats[-1], 6),
             "hook_interval_s": [round(beats[16], 6), round(beats[24], 6)],
