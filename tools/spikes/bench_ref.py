@@ -135,6 +135,8 @@ CSV_FIELDS = (
     "tonic_match",
     "hook_iou",
     "hook_search_iou",
+    "candidate_count",
+    "hook_oracle_iou",
     "hook_pass",
     "note_f1_bp",
     "note_f1_pass",
@@ -211,6 +213,12 @@ class FixtureRow:
     note_f1_dual_rmvpe: float | None = None
     note_f1_dual_selected: float | None = None
     dual_source: str | None = None
+    # A2 candidate-generation diagnostics (#158): how many production
+    # candidates were returned and the best IoU among them (top-3 oracle).
+    # oracle >= rank-1 always; oracle < 0.5 means generation, not
+    # selection, is the bottleneck. Defaults keep older rows/tests valid.
+    candidate_count: int = 0
+    hook_oracle_iou: float | None = None
 
     @property
     def cues(self) -> tuple[str, ...]:
@@ -322,8 +330,12 @@ def benchmark_pcm(
     tonic = estimate_tonic(coarse)
     flux = estimate_tempo(coarse)
 
-    chosen = chosen_segment(segment_candidates(coarse))
+    prod_candidates = segment_candidates(coarse)
+    chosen = chosen_segment(prod_candidates)
     hook_iou = iou((chosen.start_s, chosen.end_s), hook) if chosen is not None else 0.0
+    hook_oracle_iou = (
+        max(iou((c.start_s, c.end_s), hook) for c in prod_candidates) if prod_candidates else None
+    )
     aggregated = coarse.aggregated
     search = segment_candidates_from_chroma(
         aggregated.chroma,
@@ -366,7 +378,9 @@ def benchmark_pcm(
     bpm_err_pct = abs(bpm_refined - bpm_gt) / bpm_gt * 100.0 if bpm_gt > 0 else math.inf
     # Octave errors are >=100% off, so the +-2% band already fails them.
     bpm_pass = bpm_err_pct <= BPM_TOL_PCT
-    bar_gt_s = _gt_float(gt, "duration_s") / GT_BARS
+    gt_bars_raw = gt.get("bars", GT_BARS)  # long-form fixtures carry their bar count (#158)
+    gt_bars = int(gt_bars_raw) if isinstance(gt_bars_raw, int) and gt_bars_raw > 0 else GT_BARS
+    bar_gt_s = _gt_float(gt, "duration_s") / gt_bars
     bar_est_s = 240.0 / bpm_refined if bpm_refined > 0 else math.inf
     bar_err_pct = abs(bar_est_s - bar_gt_s) / bar_gt_s * 100.0 if bar_gt_s > 0 else math.inf
     bar_pass = bar_err_pct <= BAR_TOL_PCT
@@ -398,6 +412,8 @@ def benchmark_pcm(
         tonic_match=bool(tonic_match),
         hook_iou=float(hook_iou),
         hook_search_iou=float(hook_search_iou) if hook_search_iou is not None else None,
+        candidate_count=len(prod_candidates),
+        hook_oracle_iou=float(hook_oracle_iou) if hook_oracle_iou is not None else None,
         hook_pass=bool(hook_iou >= HOOK_IOU_MIN),
         note_f1_bp=float(note_f1) if note_f1 is not None else None,
         note_f1_pass=bool(note_f1 >= NOTE_F1_MIN) if note_f1 is not None else None,
@@ -444,18 +460,20 @@ def run_benchmark(
 def render_csv(rows: Sequence[FixtureRow]) -> str:
     """Serialize rows to CSV text (issue #54 evidence artifact)."""
 
-    def fmt(value: float | bool | str | None) -> str:
+    def fmt(value: float | bool | int | str | None) -> str:
         if value is None:
             return ""
         if isinstance(value, bool):
             return str(value).lower()
+        if isinstance(value, int):
+            return str(value)
         if isinstance(value, float):
             return f"{value:.6g}"
         return value
 
     lines = [",".join(CSV_FIELDS)]
     for r in rows:
-        values: list[float | bool | str | None] = [
+        values: list[float | bool | int | str | None] = [
             r.fid,
             r.style,
             r.wave,
@@ -473,6 +491,8 @@ def render_csv(rows: Sequence[FixtureRow]) -> str:
             r.tonic_match,
             r.hook_iou,
             r.hook_search_iou,
+            r.candidate_count,
+            r.hook_oracle_iou,
             r.hook_pass,
             r.note_f1_bp,
             r.note_f1_pass,

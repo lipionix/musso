@@ -6,6 +6,8 @@ decisions live in their issues/PRs and `docs/DESIGN.md` conflict table.
 
 Format: `YYYY-MM-DD | decision | evidence link | revisit-if trigger`
 
+- 2026-12-10 | V6 hook waiver CONFIRMED in substance on >=32 s fixtures (#158): hook 4/10 (need >=8) FAIL, but no longer unsatisfiable-by-construction — where candidates exist rank-1 IoU 0.857-0.991 equals the top-3 oracle on all 4 (selection exonerated); 6/10 fixtures yield ZERO candidates despite an exact 8-bar hook repeat (pulse 3/3 found, sine 0/2, harmonic 1/5), and a probe of L01 shows hook-diagonal cosine mean 0.949/min 0.852 (above the 0.80 run threshold) yet 0 candidates — bottleneck is inside candidate generation filtering/scoring, not recurrence absence and not rank-1 selection. note-F1 10/10, BPM/bar 10/10 PASS, tonic 8/10 report-only; no thresholds redefined, no production A2/C-11 change | issue #158, tools/spikes/bench_longform.py (+gen_longform.py) run output in PR #158 | revisit-if: a follow-up generation-filter issue explains/fixes zero-candidate fixtures with runs >=0.80, or larger/broader long-form sets move the oracle rate
+
 - 2026-12-10 | Evidence written once in the PR body (no Done-line duplication on issues; Blocked/converge gaps stay on the issue pre-PR); issue #1 picker text aligned to agent-ready/blocked_by as sole picker; INDEX Tests column dropped (text-search mapping inaccurate — grep tests instead) | issue #152 | revisit-if: module→test mapping is needed that grep cannot answer, or evidence must be discoverable outside PRs
 
 - 2026-12-10 | Native `blocked_by` edges are the picker source of truth (zero open blockers = ready); text `Depends:` kept as human record | issue #119 | revisit-if: edges drift from text Depends on audit

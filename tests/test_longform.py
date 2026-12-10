@@ -287,3 +287,76 @@ def test_cli_fixture_mode_writes_local_files(tmp_path: Path) -> None:
     seam_rows = list(csv.DictReader(out_csv.read_text(encoding="utf-8").splitlines()))
     assert len(seam_rows) == 3  # 2 joins + wrap
     print(f"validate_seam reuse exit={seam_code} rows={len(seam_rows)}")
+
+
+# --- #158 long-form hook calibration (gen_longform / bench oracle) ---
+
+
+def _load_tool_158(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+gen158 = _load_tool_158("musso_gen_longform_tool", ROOT / "tools" / "spikes" / "gen_longform.py")
+bench158 = _load_tool_158("musso_bench_ref_tool_158", ROOT / "tools" / "spikes" / "bench_ref.py")
+runner158 = _load_tool_158(
+    "musso_bench_longform_tool", ROOT / "tools" / "spikes" / "bench_longform.py"
+)
+
+
+def test_longform_specs_geometry_and_hook_range() -> None:
+    assert len(gen158.SPECS_L) == 10
+    seeds = {spec.seed for spec in gen158.SPECS_L}
+    assert seeds.isdisjoint(range(1101, 1111))
+    assert seeds.isdisjoint(range(2101, 2149))
+    for spec in gen158.SPECS_L:
+        beats = gen158.beat_times(spec)
+        hook_s = (
+            beats[(gen158.HOOK_START_BAR + gen158.HOOK_BARS) * 4] - beats[gen158.HOOK_START_BAR * 4]
+        )
+        assert beats[-1] >= 32.0, spec.fid
+        assert 8.0 <= hook_s <= 32.0, spec.fid
+
+
+def test_longform_hook_repeat_is_exact_copy() -> None:
+    for spec in (gen158.SPECS_L[0], gen158.SPECS_L[4]):
+        bars = gen158.melody_bars(spec)
+        assert len(bars) == gen158.LONG_BARS
+        assert (
+            bars[gen158.HOOK_REPEAT_BAR : gen158.HOOK_REPEAT_BAR + gen158.HOOK_BARS]
+            == bars[gen158.HOOK_START_BAR : gen158.HOOK_START_BAR + gen158.HOOK_BARS]
+        )
+
+
+def test_longform_render_deterministic_and_gt_shape() -> None:
+    spec = gen158.SPECS_L[4]  # fastest bpm: shortest render
+    audio_a, beats, notes = gen158.render(spec)
+    audio_b, _, _ = gen158.render(spec)
+    assert np.array_equal(audio_a, audio_b)
+    gt = gen158.ground_truth(spec, beats, notes)
+    assert gt["bars"] == gen158.LONG_BARS
+    assert gt["duration_s"] >= 32.0
+    hook_start, hook_end = gt["hook_interval_s"]
+    assert 8.0 <= hook_end - hook_start <= 32.0
+    assert gt["notes"] == notes
+
+
+def test_bench_row_carries_candidate_oracle_fields() -> None:
+    spec = gen158.SPECS_L[4]
+    audio, beats, notes = gen158.render(spec)
+    gt = gen158.ground_truth(spec, beats, notes)
+    row = bench158.benchmark_pcm(gt, audio, gen158.SAMPLE_RATE, with_transcription=False)
+    assert row.bar_gt_s == pytest.approx(row.duration_s / gen158.LONG_BARS)
+    assert row.candidate_count >= 0
+    if row.candidate_count == 0:
+        assert row.hook_oracle_iou is None
+    else:
+        assert row.hook_oracle_iou is not None
+        assert row.hook_oracle_iou >= row.hook_iou
+    assert "candidate_count" in bench158.CSV_FIELDS
+    assert "hook_oracle_iou" in bench158.CSV_FIELDS
+    lines = runner158.oracle_lines((row,))
+    assert lines[-1].startswith(("top-3 oracle >=0.5: 0/1", "top-3 oracle >=0.5: 1/1"))
