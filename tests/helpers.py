@@ -16,6 +16,7 @@ import numpy as np
 from musso.transcription import NoteEvent
 
 SLOW_STAGE_ENV = "MUSSO_TEST_SLOW_STAGE"
+LOOP_TARGET_ENV = "MUSSO_TEST_LOOP_TARGET_S"  # schedule._loop_durations_s twin (#164)
 DEFAULT_SAMPLE_RATE = 44100
 
 # A melody note spec: (start_s, end_s, midi). Times are seconds from

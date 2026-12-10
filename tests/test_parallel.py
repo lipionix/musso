@@ -31,7 +31,7 @@ from typing import cast
 
 import pytest
 from _pytest.monkeypatch import MonkeyPatch
-from helpers import write_melody_wav
+from helpers import LOOP_TARGET_ENV, write_melody_wav
 
 import musso.cli as cli_module
 from musso.cli import (
@@ -43,6 +43,15 @@ from musso.single import prepare_tracks
 
 _RATE = 22050
 _PROGRESS_RE = re.compile(r"^progress (\S+): (\S+)( done)? elapsed=([0-9.]+)s$")
+
+
+@pytest.fixture(autouse=True)
+def _short_loops(monkeypatch: MonkeyPatch) -> None:
+    # 8 s loop target instead of 64 s (env inherits into pool workers and
+    # CLI subprocesses): assertions here are loop-length relative
+    # (seq-vs-par equality, sidecar survival); full-length renders
+    # dominated suite wall time (#164).
+    monkeypatch.setenv(LOOP_TARGET_ENV, "8")
 
 
 def _song(path: Path, shift: int = 0, seconds: float = 10.0) -> Path:
@@ -94,6 +103,7 @@ def test_parallel_worker_count_formula() -> None:
     assert _parallel_workers(1) == 1
 
 
+@pytest.mark.slow  # 36 prepare-only analyses of 30 s tracks; loop shrink N/A (#164)
 def test_timing_median_of_3_and_determinism(tmp_path: Path) -> None:
     """6 x 30 s fixtures: median-of-3 parallel < sequential x0.7 at floor.
 
@@ -269,6 +279,7 @@ def test_heartbeat_lines_during_slow_stage(tmp_path: Path) -> None:
         assert max(gaps) <= 2.5, f"{stem}: heartbeat gap > 2s in {values}"
 
 
+@pytest.mark.slow  # subprocess SIGKILL + rerun; heaviest remaining parallel test (#164)
 def test_kill_test_completed_sidecars_survive(tmp_path: Path) -> None:
     """SIGKILL after first sidecar: completed sidecars valid + reused on rerun."""
     work = tmp_path / "work"
