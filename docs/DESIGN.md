@@ -321,6 +321,17 @@ sign-offs block any task):
   unresolved and does not close V2 for V6, which needs a pass or
   an explicit waiver. Tonic exact
   4/10, reported separately with no gate.
+- V2b (#55) held-out verdict (`tools/spikes/gen_heldout.py` +
+  `tools/spikes/bench_heldout.py`, #54 gates unchanged): 48
+  generated fixtures (24 cells ×2 — tempo band × major/minor ×
+  sparse/dense × vocal-like/instrumental; seeds 2101–2148, disjoint
+  from primary 1101–1110): note-F1 48/48 PASS (BP 0.581–0.945),
+  BPM/bar 39/48 PASS exactly at the scaled need (9 misses, all
+  instrumental), hook 0/48 FAIL — same C-11 <32 s whole-file cause
+  as V2 (IoU 0.250, search diagnostic none), routed to V2c (#56);
+  V2b ran (not waived), but the hook pass/waiver is still
+  outstanding for V6. Tonic exact 23/48, report-only. BP-on-mix vs
+  BP-on-stem A/B: N/A — no separation source adopted.
 
 ## Legal scope (08 M3)
 
