@@ -1,8 +1,9 @@
 """Synth package (S1-S7, R2, C2, C3): primitives, voices, range render + seam + single-track render.
 
 Re-export shim: every public ``musso.synth`` name from the pre-package
-module stays importable here so existing imports in preview/tests keep
-working untouched until preview is deleted by R1-R4 (issue #35 plan note),
+module stays importable here so existing imports in tests/tools keep
+working untouched (the throwaway V0 preview module that also
+used this shim was deleted by R1, issue #153),
 plus the S5 voice API from :mod:`musso.synth.voices`, the S6 range
 render / S7 seam / R2 ``render_track`` / C2 collection timeline
 (``render_master``/``render_collection``, issue #48) / C3 levelling
