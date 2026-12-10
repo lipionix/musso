@@ -429,6 +429,18 @@ sign-offs block any task):
   likewise WAIVED/report-only for v1; the production `seam_metrics`
   definition (both clauses, #37) and the C3 ≤3 LU boundary gate are
   unchanged. Revisit triggers are named on those Decision lines.
+- Post-v1 long-form calibration (#158, `tools/spikes/gen_longform.py` +
+  `bench_longform.py`): 10 generated ≥32 s fixtures (32 bars, exact
+  8-bar hook repeat, seeds 3101–3110) through the production pipeline.
+  Hook 4/10 FAIL (need ≥8) — waiver confirmed in substance, but the
+  gate is no longer unsatisfiable by construction: where candidates
+  exist, rank-1 IoU 0.857–0.991 equals the top-3 oracle (selection
+  exonerated); 6/10 yield zero candidates (pulse 3/3 found, sine 0/2,
+  harmonic 1/5) even though a probed fixture's hook-diagonal cosine
+  (mean 0.949, min 0.852) clears the 0.80 run threshold — the
+  bottleneck is candidate-generation filtering/scoring. note-F1 10/10
+  PASS, BPM/bar 10/10 PASS, tonic 8/10 report-only. No production
+  A2/C-11 change (measurement issue; DECISIONS #158 line).
 - V6 non-goals/triggers, frozen for v1 (each row also lives in the
   conflict table): vinyl mode — phase-2 discrete preset only (D-09);
   `beat_this` — spike only if >2/10 fixtures get wrong bar length,
