@@ -7,6 +7,7 @@ these fields. Every dataclass validates itself on construction and raises
 
 import hashlib
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, cast
@@ -362,6 +363,29 @@ class SegmentSchedule:
 
 LOOP_MIN_DURATION_S = 32.0  # loop total floor (DESIGN C-22)
 LOOP_TARGET_DURATION_S = 64.0  # loop total target, closest feasible
+_LOOP_TARGET_ENV = "MUSSO_TEST_LOOP_TARGET_S"  # test hook (MUSSO_TEST_SLOW_STAGE precedent)
+
+
+def _loop_durations_s() -> tuple[float, float]:
+    """``(min_s, target_s)`` loop-length bounds for ``plan_track``.
+
+    ``MUSSO_TEST_LOOP_TARGET_S`` overrides the target (min = target/2) so
+    integration tests render short loops instead of 64 s ones (#164);
+    unset or unparsable values keep the production defaults. Read at call
+    time so pool workers and CLI subprocesses inherit it via the
+    environment exactly like ``MUSSO_TEST_SLOW_STAGE``.
+    """
+    raw = os.environ.get(_LOOP_TARGET_ENV, "").strip()
+    if raw:
+        try:
+            target = float(raw)
+        except ValueError:
+            target = 0.0
+        if target > 0.0:
+            return target / 2.0, target
+    return LOOP_MIN_DURATION_S, LOOP_TARGET_DURATION_S
+
+
 # LP drift cycles per loop (hiss gain runs at 2x). DESIGN left k
 # unpinned, owned by R1/S5 at implementation; pinned here as the
 # starter (calibration V2/V6).
@@ -966,8 +990,9 @@ def plan_track(
     unit_samples = _js_round(unit_s * sr)
     if unit_samples <= 0:
         raise _fail(f"{base}.tempo_bpm", f"unit rounds to zero samples at sr={sr}")
-    min_samples = int(LOOP_MIN_DURATION_S * sr)
-    target_samples = int(LOOP_TARGET_DURATION_S * sr)
+    loop_min_s, loop_target_s = _loop_durations_s()
+    min_samples = int(loop_min_s * sr)
+    target_samples = int(loop_target_s * sr)
     n_min = -(-min_samples // unit_samples)
     n_star = (2 * target_samples + unit_samples) // (2 * unit_samples)
     repeats = max(n_min, n_star)

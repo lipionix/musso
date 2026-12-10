@@ -18,12 +18,23 @@ from pathlib import Path
 import numpy as np
 import pytest
 from _pytest.monkeypatch import MonkeyPatch
-from helpers import write_melody_wav, write_tone_wav
+from helpers import LOOP_TARGET_ENV, write_melody_wav, write_tone_wav
 
 from musso.cli import main
 from musso.loudness import measure_loudness
 
 _RATE = 22050
+
+
+@pytest.fixture(autouse=True)
+def _short_loops(monkeypatch: MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    # 8 s loop target instead of 64 s: assertions here are loop-length
+    # relative (plumbing, rung suffixes, cache-hit byte identity);
+    # full-length renders dominated suite wall time (#164). The clean-path
+    # test pins the production 32 s loop floor itself, so it stays exempt.
+    if request.node.name == "test_clean_path_report_and_metrics":
+        return
+    monkeypatch.setenv(LOOP_TARGET_ENV, "8")
 
 
 def _song10(path: Path) -> Path:

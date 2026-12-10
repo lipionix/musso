@@ -23,13 +23,21 @@ from typing import cast
 
 import pytest
 from _pytest.monkeypatch import MonkeyPatch
-from helpers import write_melody_wav, write_tone_wav
+from helpers import LOOP_TARGET_ENV, write_melody_wav, write_tone_wav
 
 import musso.cli as cli_module
 from musso.cli import main
 from musso.plan import CollectionInput, CollectionPlan
 
 _RATE = 22050
+
+
+@pytest.fixture(autouse=True)
+def _short_loops(monkeypatch: MonkeyPatch) -> None:
+    # 8 s loop target instead of 64 s: assertions here are loop-length
+    # relative (manifest<->files, exit codes); full-length renders
+    # dominated suite wall time (#164).
+    monkeypatch.setenv(LOOP_TARGET_ENV, "8")
 
 
 def _song(path: Path, shift: int = 0) -> Path:
