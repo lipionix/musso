@@ -52,10 +52,6 @@ grep the symbol, or read the section banners in large modules).
 
 - Public symbols: CollectionInput, CollectionPlan, PlannedTrack, camelot_position, circular_shift_st, expand_inputs, keydist, neighbour_targets, ordering_cost, plan_collection, root_histogram
 
-## musso.preview (`src/musso/preview.py`)
-
-- Public symbols: PreviewError, SegmentChoice, run_preview
-
 ## musso.schedule (`src/musso/schedule.py`)
 
 - Public symbols: Gains, Journal, Key, Overrides, Segment, SegmentSchedule, Slot, Tempo, TrackAdded, derive_seed, grid_filename_suffix, grid_label, plan_track, splitmix64
