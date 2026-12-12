@@ -76,19 +76,20 @@ def _phrase() -> ProcessedLine:
 
 def test_slots_aligned_to_bar_grid_and_repeated_per_unit() -> None:
     schedule = plan_track(_sidecar())
-    assert schedule.loop_repeats == 8  # 8s units -> closest >=32s to 64s
-    assert len(schedule.slots) == 8 * 4
+    # Post-v1: unit is the full 16 s segment (8 bars at 120 bpm), repeated.
+    assert schedule.loop_repeats == 4  # 16s units -> closest >=32s to 64s
+    assert len(schedule.slots) == 4 * 8
     assert [slot.start_bar for slot in schedule.slots] == list(range(32))
     assert all(slot.dur_bars == 1 for slot in schedule.slots)
-    unit_roots = [slot.root_pc for slot in schedule.slots[:4]]
-    assert unit_roots == [9, 5, 0, 7]
-    for unit in range(8):
-        assert [s.root_pc for s in schedule.slots[unit * 4 : (unit + 1) * 4]] == unit_roots
+    unit_roots = [slot.root_pc for slot in schedule.slots[:8]]
+    assert unit_roots == [9, 5, 0, 7, 9, 5, 0, 7]  # hinted 4 bars + preset continuation
+    for unit in range(4):
+        assert [s.root_pc for s in schedule.slots[unit * 8 : (unit + 1) * 8]] == unit_roots
 
 
 def test_total_length_is_n_times_unit_exact_samples() -> None:
     schedule = plan_track(_sidecar())
-    assert schedule.unit_length_samples == 8 * SR
+    assert schedule.unit_length_samples == 16 * SR  # full-segment unit (8 bars x 2 s)
     assert schedule.loop_length_samples == schedule.loop_repeats * schedule.unit_length_samples
     assert schedule.loop_length_samples == 64 * SR
     assert schedule.tempo.tempo_bpm == 120.0
@@ -166,17 +167,17 @@ def test_phase_offset_bar_grid_uses_aligned_half_hints() -> None:
 def test_melody_repetition_breath_gap_and_register() -> None:
     schedule = plan_track(_sidecar(), _phrase())
     assert schedule.melody is not None
-    assert len(schedule.melody) == 8 * 3  # identical phrase each unit
-    for unit in range(8):
+    assert len(schedule.melody) == 4 * 3  # identical phrase each 16 s unit
+    for unit in range(4):
         copy = schedule.melody[unit * 3 : (unit + 1) * 3]
         assert [n.midi for n in copy] == [72, 74, 76]
         assert [n.start for n in copy] == pytest.approx(
-            [unit * 8.0, unit * 8.0 + 0.5, unit * 8.0 + 1.0]
+            [unit * 16.0, unit * 16.0 + 0.5, unit * 16.0 + 1.0]
         )
     assert schedule.breath_gap_s == pytest.approx(0.5)  # last IOI gap
     assert schedule.register_centre == 74.0  # median of folded phrase
     assert schedule.transpose_st == 0  # fold shift already baked into notes
-    assert schedule.density_target == pytest.approx(1.3 / 8.0)
+    assert schedule.density_target == pytest.approx(1.3 / 16.0)
 
 
 def test_register_fallback_without_melody() -> None:
@@ -190,9 +191,9 @@ def test_bassline_repeated_within_loop() -> None:
     bassline: list[list[float | int]] = [[0.0, 2.0, 45], [2.0, 2.0, 41], [20.0, 2.0, 36]]
     schedule = plan_track(_sidecar(bassline=bassline))
     assert schedule.bassline is not None
-    assert len(schedule.bassline) == 8 * 2  # only first-unit rows repeat
+    assert len(schedule.bassline) == 4 * 2  # only within-unit (16 s) rows repeat; 20 s row drops
     assert [n.midi for n in schedule.bassline[:4]] == [45, 41, 45, 41]
-    assert schedule.bassline[2].start == pytest.approx(8.0)
+    assert schedule.bassline[2].start == pytest.approx(16.0)
 
 
 def test_gains_defaults_and_drift_pin() -> None:
