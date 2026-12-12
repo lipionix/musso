@@ -126,10 +126,12 @@ PERC_MID_BODY_GAIN = 0.15
 PERC_MID_TAU_S = 0.03
 PERC_MID_LP_HZ = 3000.0
 PERC_HIGH_SPAN_S = 0.06
-PERC_HIGH_NOISE_HZ = 13000.0
-PERC_HIGH_GAIN = 0.30
+# Softer hat recipe (#174 listening feedback: the 13000 Hz / LP7500 /
+# gain-0.30 tick was sharp and cut through the texture).
+PERC_HIGH_NOISE_HZ = 9000.0
+PERC_HIGH_GAIN = 0.14
 PERC_HIGH_TAU_S = 0.012
-PERC_HIGH_LP_HZ = 7500.0
+PERC_HIGH_LP_HZ = 5500.0
 PERC_SPAN_S = {"low": PERC_LOW_SPAN_S, "mid": PERC_MID_SPAN_S, "high": PERC_HIGH_SPAN_S}
 
 
@@ -691,7 +693,8 @@ def render_percussion(
     Kinds are detection bands, not claimed drum identities: "low" is a
     pitch-dropping tri4 thump (128->46 Hz sweep), "mid" is clocked
     LFSR noise plus a 185 Hz tri4 body through LP 3000 Hz, "high" is
-    clocked LFSR noise through LP 7500 Hz. Each event's span truncates
+    clocked LFSR noise through LP 5500 Hz at reduced gain (#174).
+    Each event's span truncates
     at the next same-kind onset (no same-kind overlap), noise streams
     are per-kind, and LP filtering runs over the whole window block —
     together these keep split renders sample-identical to whole

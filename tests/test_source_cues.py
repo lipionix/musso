@@ -213,6 +213,24 @@ def test_segment_percussion_finds_bands_on_grid() -> None:
     assert all(0.25 <= e.velocity <= 1.0 for e in events)
 
 
+def test_high_band_capped_per_bar_on_dense_hats() -> None:
+    # Produced tracks repeat identical hat samples on every 16th, so a
+    # peak threshold alone keeps them all (#174). The per-bar cap must
+    # thin high cues to the strongest few per bar.
+    sr = SR
+    pcm = 0.05 * np.sin(2 * np.pi * 220 * np.arange(4 * sr) / sr)
+    rng = np.random.default_rng(7)
+    for step in range(32):  # every 16th at 120 bpm (0.125 s steps), equal amp
+        i0 = int(step * 0.125 * sr)
+        seg_len = int(0.03 * sr)
+        pcm[i0 : i0 + seg_len] += 0.7 * rng.standard_normal(seg_len)
+    events = segment_percussion(pcm, sr=sr, tempo_bpm=120.0, bar_phase_s=0.0)
+    high = [e.start for e in events if e.kind == "high"]
+    assert high
+    assert sum(1 for s in high if s < 2.0) <= 6
+    assert sum(1 for s in high if 2.0 <= s < 4.0) <= 6
+
+
 def test_percussion_sidecar_roundtrip() -> None:
     segment = SidecarSegment(start_s=0.0, end_s=4.0)
     events = store_segment_percussion(
