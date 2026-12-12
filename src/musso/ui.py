@@ -16,6 +16,7 @@ import io
 import json
 import math
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -119,7 +120,40 @@ def _downsample_peaks(peaks: np.ndarray, limit: int = _PEAK_LIMIT) -> list[list[
     return out
 
 
-def _write_preview_wav(path: Path, pcm: np.ndarray) -> None:
+def _transcode_preview_wav(source: Path, path: Path) -> bool:
+    """Stereo 44.1 kHz WAV preview via ffmpeg (source fidelity for audition).
+
+    The decoded analysis PCM is mono 22050 Hz — fine for analysis, muffled
+    and imageless for listening. ``False`` on any ffmpeg failure so the
+    caller falls back to the PCM-derived preview.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    argv = [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        str(source),
+        "-map",
+        "0:a:0",
+        "-ac",
+        "2",
+        "-ar",
+        "44100",
+        "-c:a",
+        "pcm_s16le",
+        str(path),
+    ]
+    try:
+        proc = subprocess.run(argv, capture_output=True, check=False, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and path.is_file()
+
+
+def _write_preview_wav_from_pcm(path: Path, pcm: np.ndarray) -> None:
     """Mono int16 WAV preview from decoded float PCM (uniformly seekable)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     ints = (np.clip(pcm, -1.0, 1.0) * 32767.0).astype("<i2")
@@ -194,6 +228,13 @@ def _run_job(server: "_UIServer", job: _Job, track: _Track) -> None:
 
 class _UIServer(ThreadingHTTPServer):
     daemon_threads = True
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        # Browsers abort in-flight requests on seek; that is not an error.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)  # type: ignore[arg-type]
 
     def __init__(self, server_address: tuple[str, int], work_dir: Path) -> None:
         self.work_dir = work_dir
@@ -422,7 +463,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_error(500, str(exc) or exc.__class__.__name__)
             return
         preview_path = self._ui.track_dir / f"{track_id}-preview.wav"
-        _write_preview_wav(preview_path, decoded.pcm)
+        if not _transcode_preview_wav(path, preview_path):
+            _write_preview_wav_from_pcm(preview_path, decoded.pcm)
         track = _Track(
             track_id=track_id,
             path=path,
@@ -597,8 +639,15 @@ PAGE_HTML = """<!doctype html>
     padding:14px 16px 10px}
   .card.over{border-color:var(--orange)}
   .card-head{display:flex;align-items:center;gap:12px;min-width:0}
-  .play-btn{width:36px;height:36px;flex:none;border-radius:9px;border:1px solid #303a47;
-    background:#1d242f;color:#fff;display:grid;place-items:center;cursor:pointer;padding:0}
+  .play-btn{position:relative;width:36px;height:36px;flex:none;border-radius:9px;
+    border:1px solid #303a47;background:#1d242f;color:#fff;display:grid;
+    place-items:center;cursor:pointer;padding:0}
+  .play-btn .ic{position:absolute;inset:0;margin:auto;width:14px;height:14px;fill:currentColor;
+    transition:opacity .22s ease,transform .22s ease}
+  .play-btn .ic-pause{opacity:0;transform:rotate(90deg) scale(.5)}
+  .play-btn.playing{border-color:var(--orange);color:var(--orange)}
+  .play-btn.playing .ic-play{opacity:0;transform:rotate(-90deg) scale(.5)}
+  .play-btn.playing .ic-pause{opacity:1;transform:rotate(0deg) scale(1)}
   .play-btn:hover{background:#242d3a}
   .play-btn[disabled]{opacity:.45;cursor:default}
   .play-btn svg{width:14px;height:14px;fill:currentColor}
@@ -609,8 +658,10 @@ PAGE_HTML = """<!doctype html>
   .wave-wrap{position:relative;height:124px;margin-top:20px;touch-action:none;user-select:none;-webkit-user-select:none}
   .wave-wrap canvas{position:absolute;left:0;right:0;top:16px;width:100%;height:108px;display:block;
     background:var(--wave-bg);border-radius:8px}
+  .wave-wrap{cursor:crosshair}
+  .wave-wrap.dragging,.wave-wrap.dragging *{cursor:grabbing !important}
   .sel{position:absolute;top:16px;bottom:0;border:2px solid var(--orange);border-bottom:none;
-    border-radius:8px 8px 0 0;background:rgba(31,200,180,.05);z-index:2}
+    border-radius:8px 8px 0 0;background:rgba(31,200,180,.05);z-index:2;cursor:grab}
   .handle{position:absolute;top:0;bottom:0;width:14px;transform:translateX(-50%);cursor:ew-resize;z-index:3}
   .handle::before{content:"";position:absolute;top:0;bottom:0;left:50%;width:6px;
     transform:translateX(-50%);background:var(--orange)}
@@ -637,8 +688,26 @@ PAGE_HTML = """<!doctype html>
   .result-head{display:flex;align-items:baseline;gap:10px}
   .result-head h2{font-size:13px;font-weight:600;margin:0}
   .result-head span{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-  .result audio{width:100%;margin-top:10px}
-  .result .btn{margin-top:10px}
+  .result-controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:12px}
+  .result-time{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;
+    min-width:96px;text-align:center}
+  .icon-btn{width:32px;height:32px;flex:none;border-radius:8px;border:1px solid #303a47;
+    background:#1d242f;color:var(--muted);display:grid;place-items:center;cursor:pointer;padding:0}
+  .icon-btn svg{width:16px;height:16px}
+  .icon-btn[aria-pressed="true"]{color:var(--orange);border-color:var(--orange)}
+  .icon-btn:focus-visible{outline:2px solid var(--orange);outline-offset:2px}
+  .slider{-webkit-appearance:none;appearance:none;height:4px;border-radius:999px;
+    background:#39424f;cursor:pointer;padding:0}
+  .slider:focus-visible{outline:2px solid var(--orange);outline-offset:4px}
+  .slider::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;
+    background:var(--orange);border:2px solid #171106}
+  .slider::-moz-range-thumb{width:12px;height:12px;border-radius:50%;
+    background:var(--orange);border:2px solid #171106}
+  .slider::-moz-range-track{height:4px;border-radius:999px;background:#39424f}
+  .slider::-moz-range-progress{height:4px;border-radius:999px;background:var(--orange)}
+  .slider.vol{width:110px}
+  .slider.seek{flex:1;min-width:140px}
+  .result .btn{margin-top:12px}
   [hidden]{display:none !important}
 </style>
 </head>
@@ -653,10 +722,11 @@ PAGE_HTML = """<!doctype html>
 
   <section class="card" id="card">
     <div class="card-head">
-      <button class="play-btn" id="playBtn" type="button"
+      <button class="play-btn" id="playBtn" type="button" data-label-play="Play selected fragment"
         aria-label="Play selected fragment" disabled>
-        <svg id="iconPlay" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11l9-5.5z"/></svg>
-        <svg id="iconPause" viewBox="0 0 16 16" aria-hidden="true" hidden>
+        <svg class="ic ic-play" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M4 2.5v11l9-5.5z"/></svg>
+        <svg class="ic ic-pause" viewBox="0 0 16 16" aria-hidden="true">
           <path d="M3.5 2.5h3v11h-3zM9.5 2.5h3v11h-3z"/></svg>
       </button>
       <div class="track-text">
@@ -693,13 +763,39 @@ PAGE_HTML = """<!doctype html>
     <label class="lab" for="endInput">End</label>
     <input class="time-input" id="endInput" type="text" inputmode="numeric" value="0:00" disabled>
     <label class="check-lab"><input type="checkbox" id="loopCheck" checked> Loop fragment</label>
+    <label class="lab" for="fragVol">Volume</label>
+    <input class="slider vol" id="fragVol" type="range" min="0" max="100" value="100"
+      aria-label="Fragment volume">
     <span class="spacer"></span>
     <button class="btn primary" id="genBtn" type="button" disabled>Generate ambient</button>
   </div>
 
   <section class="result" id="resultBox" hidden>
     <div class="result-head"><h2>Generated loop</h2><span id="resultMeta"></span></div>
-    <audio id="resultAudio" controls loop></audio>
+    <audio id="resultAudio" loop hidden></audio>
+    <div class="result-controls">
+      <button class="play-btn" id="resultPlayBtn" type="button"
+        data-label-play="Play generated loop"
+        aria-label="Play generated loop">
+        <svg class="ic ic-play" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M4 2.5v11l9-5.5z"/></svg>
+        <svg class="ic ic-pause" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M3.5 2.5h3v11h-3zM9.5 2.5h3v11h-3z"/></svg>
+      </button>
+      <input class="slider seek" id="resultSeek" type="range" min="0" max="0" step="0.1" value="0"
+        aria-label="Seek">
+      <span class="result-time" id="resultTime">00:00 / 00:00</span>
+      <button class="icon-btn" id="resultLoopBtn" type="button" aria-pressed="true"
+        aria-label="Loop generated loop">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M17 1l4 4-4 4"/><path d="M3 11V9a4 4 0 014-4h14"/>
+          <path d="M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 01-4 4H3"/></svg>
+      </button>
+      <label class="lab" for="resultVol">Volume</label>
+      <input class="slider vol" id="resultVol" type="range" min="0" max="100" value="100"
+        aria-label="Result volume">
+    </div>
     <a class="btn" id="downloadBtn" href="#" download>Download WAV</a>
   </section>
 
@@ -716,11 +812,14 @@ const els = {
   handleL: $("handleL"), handleR: $("handleR"),
   title: $("trackTitle"), meta: $("trackMeta"), readout: $("readout"),
   footStart: $("footStart"), footEnd: $("footEnd"), hint: $("hint"),
-  playBtn: $("playBtn"), iconPlay: $("iconPlay"), iconPause: $("iconPause"),
+  playBtn: $("playBtn"),
   src: $("srcAudio"), startInput: $("startInput"), endInput: $("endInput"),
-  loopCheck: $("loopCheck"), genBtn: $("genBtn"),
+  loopCheck: $("loopCheck"), genBtn: $("genBtn"), fragVol: $("fragVol"),
   resultBox: $("resultBox"), resultAudio: $("resultAudio"),
   resultMeta: $("resultMeta"), downloadBtn: $("downloadBtn"),
+  resultPlayBtn: $("resultPlayBtn"), resultSeek: $("resultSeek"),
+  resultTime: $("resultTime"), resultVol: $("resultVol"),
+  resultLoopBtn: $("resultLoopBtn"),
   log: $("log"), errorText: $("errorText"), fileInput: $("fileInput"),
 };
 const state = {
@@ -767,6 +866,9 @@ function clearResult() {
   els.resultAudio.pause();
   els.resultAudio.removeAttribute("src");
   els.downloadBtn.href = "#";
+  els.resultSeek.value = "0";
+  els.resultSeek.max = "0";
+  els.resultTime.textContent = "00:00 / 00:00";
 }
 function clearResultIfChanged() {
   const g = state.generated;
@@ -859,7 +961,13 @@ function syncUI() {
     if (document.activeElement !== els.endInput) els.endInput.value = fmtInput(state.end);
     if (els.src.paused) els.readout.textContent = fmt(state.start) + " / " + fmt(state.end);
   }
+  ensurePlayheadInSelection();
   draw();
+}
+function ensurePlayheadInSelection() {
+  if (els.src.paused || !state.trackId) return;
+  const cur = els.src.currentTime;
+  if (cur < state.start - 0.02 || cur >= state.end) els.src.currentTime = state.start;
 }
 function pxToTime(clientX) {
   const rect = els.canvas.getBoundingClientRect();
@@ -894,6 +1002,7 @@ els.waveWrap.addEventListener("pointerdown", (ev) => {
   else if (Math.abs(x - timeToPx(state.end)) <= 10) drag = { mode: "r" };
   else if (t > state.start && t < state.end) drag = { mode: "move", offset: t - state.start };
   else { drag = { mode: "new", anchor: t }; state.start = t; state.end = t; }
+  els.waveWrap.classList.add("dragging");
   ev.preventDefault();
   syncUI();
 });
@@ -918,6 +1027,7 @@ els.waveWrap.addEventListener("pointermove", (ev) => {
 function endDrag() {
   if (!drag) return;
   drag = null;
+  els.waveWrap.classList.remove("dragging");
   finalizeSelection();
 }
 els.waveWrap.addEventListener("pointerup", endDrag);
@@ -964,25 +1074,36 @@ els.startInput.addEventListener("change", () => inputChanged("l"));
 els.endInput.addEventListener("change", () => inputChanged("r"));
 window.addEventListener("resize", draw);
 
-function setPlayIcon() {
-  const playing = !els.src.paused;
-  els.iconPlay.hidden = playing;
-  els.iconPause.hidden = !playing;
+function setPlaying(btn, playing) {
+  btn.classList.toggle("playing", playing);
+  btn.setAttribute("aria-label", playing ? "Pause" : btn.dataset.labelPlay || "Play");
 }
 function playTick() {
+  const cur = els.src.currentTime;
+  if (cur >= state.end) {
+    if (els.loopCheck.checked) {
+      els.src.currentTime = state.start;
+      els.src.play().catch(() => {});
+    } else { els.src.pause(); draw(); return; }
+  }
   draw();
   if (!els.src.paused) requestAnimationFrame(playTick);
 }
-els.src.addEventListener("play", () => { setPlayIcon(); requestAnimationFrame(playTick); });
-els.src.addEventListener("pause", () => { setPlayIcon(); syncUI(); });
+els.src.addEventListener("play", () => {
+  setPlaying(els.playBtn, true);
+  requestAnimationFrame(playTick);
+});
+els.src.addEventListener("pause", () => { setPlaying(els.playBtn, false); syncUI(); });
+// Selection end == file end: the media "ended" pause would eat the loop.
+els.src.addEventListener("ended", () => {
+  if (els.loopCheck.checked && state.trackId) {
+    els.src.currentTime = state.start;
+    els.src.play().catch(() => {});
+  }
+});
 els.src.addEventListener("timeupdate", () => {
-  const cur = els.src.currentTime;
   if (!els.src.paused) {
-    els.readout.textContent = fmt(cur) + " / " + fmt(state.end);
-    if (cur >= state.end) {
-      if (els.loopCheck.checked) { els.src.currentTime = state.start; }
-      else { els.src.pause(); }
-    }
+    els.readout.textContent = fmt(els.src.currentTime) + " / " + fmt(state.end);
   }
 });
 els.playBtn.addEventListener("click", () => {
@@ -990,6 +1111,7 @@ els.playBtn.addEventListener("click", () => {
   if (!els.src.paused) { els.src.pause(); return; }
   const cur = els.src.currentTime;
   if (cur < state.start - 0.05 || cur >= state.end - 0.05) els.src.currentTime = state.start;
+  els.resultAudio.pause();
   els.src.play().catch(() => showError("Browser refused to play the preview"));
 });
 
@@ -1082,6 +1204,71 @@ els.genBtn.addEventListener("click", async () => {
     syncUI();
   }
 });
+
+/* Custom result player + volume sliders */
+function setFill(input) {
+  const max = Number(input.max) || 0;
+  const min = Number(input.min) || 0;
+  const pct = max > min ? ((Number(input.value) - min) / (max - min)) * 100 : 0;
+  input.style.background =
+    "linear-gradient(to right, var(--orange) " + pct + "%, #39424f " + pct + "%)";
+}
+function initVolume(input, audio, storageKey) {
+  let saved = 100;
+  try {
+    const raw = Number(localStorage.getItem(storageKey));
+    if (isFinite(raw) && raw >= 0 && raw <= 100) saved = raw;
+  } catch (err) { /* storage unavailable */ }
+  input.value = String(saved);
+  audio.volume = saved / 100;
+  setFill(input);
+  input.addEventListener("input", () => {
+    audio.volume = Number(input.value) / 100;
+    setFill(input);
+    try { localStorage.setItem(storageKey, input.value); } catch (err) { /* ignore */ }
+  });
+}
+initVolume(els.fragVol, els.src, "musso-ui-frag-vol");
+initVolume(els.resultVol, els.resultAudio, "musso-ui-result-vol");
+let resultScrubbing = false;
+function resultClock() {
+  const cur = els.resultAudio.currentTime || 0;
+  const dur = els.resultAudio.duration || 0;
+  els.resultTime.textContent = fmt(cur) + " / " + fmt(dur);
+}
+els.resultAudio.addEventListener("loadedmetadata", () => {
+  els.resultSeek.max = String(els.resultAudio.duration || 0);
+  if (!resultScrubbing) els.resultSeek.value = "0";
+  setFill(els.resultSeek);
+  resultClock();
+});
+els.resultAudio.addEventListener("timeupdate", () => {
+  if (!resultScrubbing) {
+    els.resultSeek.value = String(els.resultAudio.currentTime || 0);
+    setFill(els.resultSeek);
+  }
+  resultClock();
+});
+els.resultSeek.addEventListener("input", () => {
+  resultScrubbing = true;
+  els.resultAudio.currentTime = Number(els.resultSeek.value);
+  setFill(els.resultSeek);
+  resultClock();
+});
+els.resultSeek.addEventListener("change", () => { resultScrubbing = false; });
+els.resultPlayBtn.addEventListener("click", () => {
+  if (!els.resultAudio.paused) { els.resultAudio.pause(); return; }
+  els.src.pause();
+  els.resultAudio.play().catch(() => showError("Browser refused to play the loop"));
+});
+els.resultAudio.addEventListener("play", () => setPlaying(els.resultPlayBtn, true));
+els.resultAudio.addEventListener("pause", () => setPlaying(els.resultPlayBtn, false));
+els.resultLoopBtn.addEventListener("click", () => {
+  const next = !els.resultAudio.loop;
+  els.resultAudio.loop = next;
+  els.resultLoopBtn.setAttribute("aria-pressed", String(next));
+});
+setFill(els.resultSeek);
 syncUI();
 </script>
 </body>
