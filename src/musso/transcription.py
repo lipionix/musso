@@ -41,6 +41,7 @@ samples, unexpected model output shapes) raise — no blanket swallow.
 that need them, so importing this module stays cheap.
 """
 
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -105,12 +106,25 @@ class _UnexpectedModelShapeError(RuntimeError):
 
 @dataclass(frozen=True)
 class NoteEvent:
-    """One decoded note: ``(start, duration, midi, confidence)``."""
+    """One decoded note: ``(start, duration, midi, confidence)``.
+
+    Post-v1 source-cue additions (additive, defaults keep every legacy
+    construction bit-identical): ``velocity`` in [0, 1] is the rendered
+    amplitude of this note (1.0 = unaccented; assigned from source PCM
+    onset energy by ``single`` — never from transcription confidence),
+    and ``bend_start_st``/``bend_end_st`` are semitone pitch offsets at
+    the note's start/end relative to ``midi`` (0.0 = no bend; a linear
+    glide between them is rendered by the lead voice). Ranges are
+    validated at the schedule/voice trust boundaries.
+    """
 
     start: float
     duration: float
     midi: int
     confidence: float
+    velocity: float = 1.0
+    bend_start_st: float = 0.0
+    bend_end_st: float = 0.0
 
     @property
     def end(self) -> float:
@@ -747,6 +761,9 @@ def postprocess(
             duration=note.duration,
             midi=note.midi + transpose_st,
             confidence=note.confidence,
+            velocity=note.velocity,
+            bend_start_st=note.bend_start_st,
+            bend_end_st=note.bend_end_st,
         )
         for note in phrase
     )
@@ -1200,6 +1217,209 @@ def notes_from_rmvpe_f0(
         prev_cents = cents
     flush(int(track.shape[0]))
     return tuple(notes)
+
+
+# --- Post-v1 source-cue: syllable segmentation + PCM velocities ---------------
+# notes_from_rmvpe_f0 segments by pitch jumps, which merges a bar of
+# same-pitch syllabic flow into one long note. Syllable segmentation instead
+# splits the RMVPE contour on voicing gaps (consonants/breaths), abrupt
+# pitch jumps (>= RMVPE_SYLLABLE_SPLIT_ST), and optional caller onsets
+# (BP), keeping each syllable's edge pitch as a bend relative to its
+# median pitch. Starter pins; calibration owner: post-v1 syllable-beat fixture.
+RMVPE_SYLLABLE_GAP_S = 0.03
+RMVPE_SYLLABLE_MIN_DUR_S = 0.03
+RMVPE_SYLLABLE_SPLIT_ST = 1.5
+RMVPE_SYLLABLE_EDGE_FRAMES = 3
+RMVPE_SYLLABLE_BEND_MAX_ST = 6.0
+# Mean-voicing floor per syllable (starter, bench_syllable_beat-calibrated): below
+# this RMVPE is mostly tracking accompaniment (bass roots) between
+# syllables, not the voice.
+RMVPE_SYLLABLE_MIN_VOICING = 0.15
+
+# Per-note rendered velocity from source PCM onset energy (starter pins):
+# RMS over the first VELOCITY_WINDOW_S of the note, normalised by the
+# 90th-percentile note RMS of the set, floored so quiet notes stay audible.
+VELOCITY_WINDOW_S = 0.12
+VELOCITY_FLOOR = 0.3
+
+
+def notes_from_rmvpe_syllables(
+    f0_hz: np.ndarray,
+    voicing: np.ndarray | None = None,
+    *,
+    offset_s: float = 0.0,
+    gap_s: float = RMVPE_SYLLABLE_GAP_S,
+    min_dur_s: float = RMVPE_SYLLABLE_MIN_DUR_S,
+    split_st: float = RMVPE_SYLLABLE_SPLIT_ST,
+    min_voicing: float = RMVPE_SYLLABLE_MIN_VOICING,
+    onsets_s: tuple[float, ...] | list[float] = (),
+) -> tuple[NoteEvent, ...]:
+    """Segment an RMVPE F0 track into syllable notes (source-cue path).
+
+    Contiguous voiced runs merge across unvoiced gaps shorter than
+    ``gap_s``, then split at caller onsets (segment-local seconds) and
+    at sustained pitch jumps (median of the next up-to-3 voiced frames
+    vs the previous up-to-3, >= ``split_st`` semitones — single-frame
+    octave flicker does not split). Runs shorter than ``min_dur_s``
+    drop, as do runs whose mean voicing is below ``min_voicing``.
+    Each syllable's pitch is its
+    median MIDI (rounded); ``bend_start_st``/``bend_end_st`` are the
+    median edge-frame pitches (up to ``RMVPE_SYLLABLE_EDGE_FRAMES``
+    voiced frames) minus that MIDI, clamped to
+    ``+-RMVPE_SYLLABLE_BEND_MAX_ST``. Confidence (and, until the caller
+    reassigns it from PCM energy, velocity) is the run's mean voicing
+    clipped to [0, 1], else 1.0. ``offset_s`` shifts all note times.
+    """
+    track = np.asarray(f0_hz, dtype=np.float64)
+    if track.ndim != 1:
+        raise ValueError(f"voiced track expects a 1-D track, got {track.shape}")
+    if not np.isfinite(track).all():
+        raise ValueError("voiced track expects finite samples")
+    if (track < 0).any():
+        raise ValueError("voiced track expects F0 >= 0 (0 = unvoiced)")
+    voice: np.ndarray | None = None
+    if voicing is not None:
+        voice = np.asarray(voicing, dtype=np.float64)
+        if voice.shape != track.shape:
+            raise ValueError(f"voicing shape {voice.shape} != f0 shape {track.shape}")
+        if not np.isfinite(voice).all():
+            raise ValueError("voicing expects finite samples")
+    offset = float(offset_s)
+    if not math.isfinite(offset) or offset < 0.0:
+        raise ValueError(f"offset_s must be finite and >= 0, got {offset_s!r}")
+    for name, value in (("gap_s", gap_s), ("min_dur_s", min_dur_s), ("split_st", split_st)):
+        if not math.isfinite(float(value)) or float(value) < 0.0:
+            raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    if not math.isfinite(float(min_voicing)) or not 0.0 <= float(min_voicing) <= 1.0:
+        raise ValueError(f"min_voicing must be in [0, 1], got {min_voicing!r}")
+    dt = RMVPE_FRAME_DT_S
+    gap_frames = int(round(float(gap_s) / dt))
+    min_frames = max(1, int(round(float(min_dur_s) / dt)))
+    n = int(track.shape[0])
+    midis = np.where(track > 0.0, 69.0 + 12.0 * np.log2(np.maximum(track, 1e-12) / 440.0), 0.0)
+
+    voiced_runs: list[tuple[int, int]] = []
+    start: int | None = None
+    for i in range(n):
+        if track[i] > 0.0:
+            if start is None:
+                start = i
+        elif start is not None:
+            voiced_runs.append((start, i))
+            start = None
+    if start is not None:
+        voiced_runs.append((start, n))
+    merged: list[tuple[int, int]] = []
+    for run_start, run_end in voiced_runs:
+        if merged and run_start - merged[-1][1] <= gap_frames:
+            merged[-1] = (merged[-1][0], run_end)
+        else:
+            merged.append((run_start, run_end))
+
+    onset_frames = [
+        int(round((float(o) - offset) / dt)) for o in onsets_s if math.isfinite(float(o))
+    ]
+    notes: list[NoteEvent] = []
+    for run_start, run_end in merged:
+        splits = {run_start, run_end}
+        for frame in onset_frames:
+            if run_start + min_frames <= frame <= run_end - min_frames:
+                splits.add(frame)
+        run_voiced = [i for i in range(run_start, run_end) if track[i] > 0.0]
+        for pos in range(1, len(run_voiced)):
+            i = run_voiced[pos]
+            prev_midis = [float(midis[j]) for j in run_voiced[max(0, pos - 3) : pos]]
+            next_midis = [float(midis[j]) for j in run_voiced[pos : pos + 3]]
+            if (
+                abs(float(np.median(next_midis)) - float(np.median(prev_midis))) >= float(split_st)
+                and i - run_start >= min_frames
+                and run_end - i >= min_frames
+            ):
+                splits.add(i)
+        bounds = sorted(splits)
+        for seg_start, seg_end in zip(bounds, bounds[1:], strict=False):
+            if seg_end - seg_start < min_frames:
+                continue
+            voiced_idx = [i for i in range(seg_start, seg_end) if track[i] > 0.0]
+            if len(voiced_idx) < min_frames:
+                continue
+            seg_midis = [float(midis[i]) for i in voiced_idx]
+            midi = int(round(float(np.median(seg_midis))))
+            if not 0 <= midi <= 127:
+                continue
+            edge_n = min(RMVPE_SYLLABLE_EDGE_FRAMES, len(seg_midis))
+            bend_start = float(np.median(seg_midis[:edge_n])) - midi
+            bend_end = float(np.median(seg_midis[-edge_n:])) - midi
+            confidence = 1.0
+            if voice is not None:
+                confidence = float(np.clip(np.mean(voice[seg_start:seg_end]), 0.0, 1.0))
+                if confidence < float(min_voicing):
+                    continue
+            notes.append(
+                NoteEvent(
+                    start=offset + seg_start * dt,
+                    duration=(seg_end - seg_start) * dt,
+                    midi=midi,
+                    confidence=confidence,
+                    velocity=confidence if voice is not None else 1.0,
+                    bend_start_st=float(
+                        np.clip(bend_start, -RMVPE_SYLLABLE_BEND_MAX_ST, RMVPE_SYLLABLE_BEND_MAX_ST)
+                    ),
+                    bend_end_st=float(
+                        np.clip(bend_end, -RMVPE_SYLLABLE_BEND_MAX_ST, RMVPE_SYLLABLE_BEND_MAX_ST)
+                    ),
+                )
+            )
+    return tuple(notes)
+
+
+def velocities_from_pcm(
+    notes: tuple[NoteEvent, ...] | list[NoteEvent],
+    pcm: np.ndarray,
+    sr: int,
+    *,
+    window_s: float = VELOCITY_WINDOW_S,
+) -> tuple[float, ...]:
+    """Per-note velocities from source PCM onset energy (starter pins).
+
+    Velocity of a note is its RMS over the first ``window_s`` seconds
+    (clipped to the note and the buffer), normalised by the
+    90th-percentile RMS across ``notes`` and mapped into
+    ``[VELOCITY_FLOOR, 1.0]``. Note times are PCM-local seconds. An
+    all-silent set returns 1.0 per note (no accent information).
+    """
+    if isinstance(sr, bool) or not isinstance(sr, int) or sr <= 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueError(f"sr must be a positive int, got {sr!r}")
+    if not math.isfinite(float(window_s)) or float(window_s) <= 0.0:
+        raise ValueError(f"window_s must be positive and finite, got {window_s!r}")
+    signal = np.asarray(pcm, dtype=np.float64)
+    if signal.ndim != 1:
+        raise ValueError(f"pcm expects a 1-D mono array, got shape {signal.shape}")
+    if not np.isfinite(signal).all():
+        raise ValueError("pcm expects finite samples")
+    ordered = tuple(notes)
+    if not ordered:
+        return ()
+    rms_values: list[float] = []
+    for i, note in enumerate(ordered):
+        if not math.isfinite(note.start) or not math.isfinite(note.duration):
+            raise ValueError(f"notes[{i}] start/duration must be finite")
+        if note.start < 0.0 or note.duration < 0.0:
+            raise ValueError(f"notes[{i}] start/duration must be >= 0")
+        lo = min(len(signal), max(0, int(round(note.start * sr))))
+        hi = min(len(signal), int(round(min(note.end, note.start + float(window_s)) * sr)))
+        if hi <= lo:
+            rms_values.append(0.0)
+        else:
+            window = signal[lo:hi]
+            rms_values.append(float(np.sqrt(np.mean(window * window))))
+    ref = float(np.percentile(np.asarray(rms_values, dtype=np.float64), 90))
+    if not math.isfinite(ref) or ref <= 0.0:
+        return tuple(1.0 for _ in ordered)
+    return tuple(
+        float(np.clip(VELOCITY_FLOOR + (1.0 - VELOCITY_FLOOR) * (rms / ref), VELOCITY_FLOOR, 1.0))
+        for rms in rms_values
+    )
 
 
 def transcribe_rmvpe(
