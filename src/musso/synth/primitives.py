@@ -212,6 +212,13 @@ class SynthState:
     sr: int = SAMPLE_RATE
     t_samples: int = 0
     lfsr_state: LfsrState = field(init=False)
+    # Post-v1 source-cue: separate deterministic noise streams for the
+    # percussion bus (seeded from ``seed`` in __post_init__/reset), so
+    # percussion never perturbs the hiss stream's sequence. One stream
+    # per noise kind keeps chronological generation order (and thus
+    # split-render invariance) when kinds overlap in time.
+    perc_mid_lfsr_state: LfsrState = field(init=False)
+    perc_high_lfsr_state: LfsrState = field(init=False)
     lp_zi: dict[str, F64] = field(default_factory=_zero_lp_zi)
     pad_phases: dict[int, float] = field(default_factory=dict[int, float])
     bell_index: int = 0
@@ -221,11 +228,15 @@ class SynthState:
         if isinstance(self.sr, bool) or not isinstance(self.sr, int) or self.sr <= 0:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError(f"sr must be a positive int, got {self.sr!r}")
         self.lfsr_state = create_lfsr(15, self.seed)
+        self.perc_mid_lfsr_state = create_lfsr(15, self.seed ^ 0x5EED)
+        self.perc_high_lfsr_state = create_lfsr(15, self.seed ^ 0xBEEF)
 
     def reset(self) -> None:
         """Restore initial state in place (standalone loops reset per track)."""
         self.t_samples = 0
         self.lfsr_state = create_lfsr(15, self.seed)
+        self.perc_mid_lfsr_state = create_lfsr(15, self.seed ^ 0x5EED)
+        self.perc_high_lfsr_state = create_lfsr(15, self.seed ^ 0xBEEF)
         self.lp_zi = _zero_lp_zi()
         self.pad_phases = {}
         self.bell_index = 0

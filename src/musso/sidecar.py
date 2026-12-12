@@ -44,6 +44,7 @@ DESIGN appendix together):
     segments.pc_hist    A5 (#19)        segment_stats
     segments.bass_root_hints A5 (#19)   segment_stats
     segments.bassline   A5 (#19)        segment_stats
+    segments.percussion A7 (post-v1)    segment_stats
     segments.slot_weights A5 (#19)      segment_stats
     segments.slot_energy A5 (#19)       segment_stats
     segments.melody_confidence T2.6 (#28) transcription
@@ -217,6 +218,7 @@ _TEMPO_SOURCES = frozenset({"flux", "notes"})
 _MELODY_SOURCES = frozenset({"transcribed", "contour", "chord-tone"})
 _HARMONY_SOURCES = frozenset({"fitted", "detected", "drone"})
 _RUNGS = frozenset({"L2", "L1", "L0"})
+_PERC_KINDS = frozenset({"low", "mid", "high"})
 _SEGMENT_FIELDS = frozenset(
     {
         "start_s",
@@ -236,6 +238,7 @@ _SEGMENT_FIELDS = frozenset(
         "pc_hist",
         "bass_root_hints",
         "bassline",
+        "percussion",
         "slot_weights",
         "slot_energy",
         "melody_confidence",
@@ -282,6 +285,7 @@ FIELD_REGISTRY: dict[str, tuple[str, str]] = {
     "segments.pc_hist": ("A5 (#19)", "segment_stats"),
     "segments.bass_root_hints": ("A5 (#19)", "segment_stats"),
     "segments.bassline": ("A5 (#19)", "segment_stats"),
+    "segments.percussion": ("A7 (post-v1 source-cue)", "segment_stats"),
     "segments.slot_weights": ("A5 (#19)", "segment_stats"),
     "segments.slot_energy": ("A5 (#19)", "segment_stats"),
     "segments.melody_confidence": ("T2.6 (#28)", "transcription"),
@@ -416,6 +420,32 @@ def _check_bassline(value: object, path: str) -> list[list[float | int]]:
     return out
 
 
+def _check_percussion(value: object, path: str) -> list[list[float | str]]:
+    """Validate A7 rows ``[start_s, kind, velocity]``; return clean copies."""
+    if not isinstance(value, (list, tuple)):
+        raise _fail(path, f"expected list, got {type(value).__name__}")
+    rows = cast("tuple[object, ...] | list[object]", value)
+    out: list[list[float | str]] = []
+    for index, row in enumerate(rows):
+        row_path = f"{path}[{index}]"
+        if not isinstance(row, (list, tuple)):
+            raise _fail(row_path, "expected [start_s, kind, velocity] triple")
+        triple = cast("tuple[object, ...] | list[object]", row)
+        if len(triple) != 3:
+            raise _fail(row_path, "expected [start_s, kind, velocity] triple")
+        start = _check_number(triple[0], f"{row_path}[0]")
+        if start < 0.0:
+            raise _fail(f"{row_path}[0]", "negative start_s")
+        kind = _check_str(triple[1], f"{row_path}[1]")
+        if kind not in _PERC_KINDS:
+            raise _fail(f"{row_path}[1]", f"must be one of {sorted(_PERC_KINDS)}, got {kind!r}")
+        velocity = _check_number(triple[2], f"{row_path}[2]")
+        if not 0.0 <= velocity <= 1.0:
+            raise _fail(f"{row_path}[2]", "velocity outside [0, 1]")
+        out.append([start, kind, velocity])
+    return out
+
+
 def _check_json_value(value: object, path: str) -> None:
     if value is None or isinstance(value, (str, bool, int)):
         return
@@ -505,6 +535,8 @@ class Segment:
     pc_hist: list[float] | None = None
     bass_root_hints: list[int | None] | None = None
     bassline: list[list[float | int]] | None = None
+    # A7 (post-v1 source-cue) percussion cues; None until computed.
+    percussion: list[list[float | str]] | None = None
     slot_weights: list[float] | None = None
     slot_energy: list[float] | None = None
     # T2.6 (#28) BP-transcription products; None until computed. The
@@ -544,6 +576,9 @@ class Segment:
             ),
             "bassline": (
                 [list(row) for row in self.bassline] if self.bassline is not None else None
+            ),
+            "percussion": (
+                [list(row) for row in self.percussion] if self.percussion is not None else None
             ),
             "slot_weights": (list(self.slot_weights) if self.slot_weights is not None else None),
             "slot_energy": list(self.slot_energy) if self.slot_energy is not None else None,
@@ -901,6 +936,8 @@ class Sidecar:
                 _check_bass_hints(segment_obj.bass_root_hints, f"{base}.bass_root_hints")
             if segment_obj.bassline is not None:
                 _check_bassline(segment_obj.bassline, f"{base}.bassline")
+            if segment_obj.percussion is not None:
+                _check_percussion(segment_obj.percussion, f"{base}.percussion")
             if segment_obj.slot_weights is not None:
                 _check_nonneg_float_list(segment_obj.slot_weights, f"{base}.slot_weights")
             if segment_obj.slot_energy is not None:
@@ -1162,6 +1199,12 @@ class Sidecar:
                 if bassline_raw is not None
                 else None
             )
+            percussion_raw: object = seg_map.get("percussion")
+            percussion_value: list[list[float | str]] | None = (
+                _check_percussion(percussion_raw, f"{base}.percussion")
+                if percussion_raw is not None
+                else None
+            )
             weights_raw: object = seg_map.get("slot_weights")
             weights_value: list[float] | None = (
                 _check_nonneg_float_list(weights_raw, f"{base}.slot_weights")
@@ -1257,6 +1300,7 @@ class Sidecar:
                     pc_hist=pc_hist_value,
                     bass_root_hints=hints_value,
                     bassline=bassline_value,
+                    percussion=percussion_value,
                     slot_weights=weights_value,
                     slot_energy=energy_value,
                     melody_confidence=melody_confidence_value,

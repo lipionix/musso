@@ -893,6 +893,7 @@ user-appended segment records use `segments.source` with `source="user"`.
 | segments.pc_hist | A5 (#19) | segment_stats |
 | segments.bass_root_hints | A5 (#19) | segment_stats |
 | segments.bassline | A5 (#19) | segment_stats |
+| segments.percussion | A7 (post-v1 source-cue) | segment_stats |
 | segments.slot_weights | A5 (#19) | segment_stats |
 | segments.slot_energy | A5 (#19) | segment_stats |
 | segments.melody_confidence | T2.6 (#28) | transcription |

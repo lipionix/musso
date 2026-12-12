@@ -35,7 +35,7 @@ from collections.abc import Sequence
 import numpy as np
 from numpy.typing import NDArray
 
-from musso.schedule import SEED_NS, splitmix64
+from musso.schedule import PERC_KINDS, SEED_NS, PercEvent, splitmix64
 from musso.synth.primitives import (
     BELL_LP_HZ,
     HISS_LP_HZ,
@@ -104,6 +104,33 @@ BELL_ECHO_MIN_IOI_S = 0.9  # synth-spec Bells: echo suppressed when IOI <0.9 s
 # --- Hiss bus (synth-spec Hiss) ---------------------------------------------
 HISS_CLOCK_HZ = 7500.0  # synth-spec Hiss: LFSR15 clocked 7500 Hz (mode 15 in SynthState)
 HISS_GAIN = 0.025  # synth-spec Hiss: LP 2400 *0.025 (2400 = HISS_LP_HZ, primitives)
+# Post-v1 source-cue hiss drift depth (DESIGN sketched +-22%; wired here as
+# the starter pin, applied only when a schedule sets hiss_drift_depth > 0
+# via render_range — direct render_hiss calls stay undrifted by default).
+HISS_DRIFT_DEPTH = 0.22
+
+# --- Percussion bus (post-v1 source-cue; recipes adapted from the griptape
+# vinyl drum formulas, MIT / same author) -----------------------------------
+PERC_ATTACK_S = 0.002
+PERC_LOW_SPAN_S = 0.14
+PERC_LOW_F_END_HZ = 46.0
+PERC_LOW_F_SWEEP_HZ = 82.0
+PERC_LOW_SWEEP_TAU_S = 0.024
+PERC_LOW_TAU_S = 0.045
+PERC_LOW_GAIN = 0.55
+PERC_MID_SPAN_S = 0.10
+PERC_MID_NOISE_HZ = 8200.0
+PERC_MID_NOISE_GAIN = 0.28
+PERC_MID_BODY_HZ = 185.0
+PERC_MID_BODY_GAIN = 0.15
+PERC_MID_TAU_S = 0.03
+PERC_MID_LP_HZ = 3000.0
+PERC_HIGH_SPAN_S = 0.06
+PERC_HIGH_NOISE_HZ = 13000.0
+PERC_HIGH_GAIN = 0.30
+PERC_HIGH_TAU_S = 0.012
+PERC_HIGH_LP_HZ = 7500.0
+PERC_SPAN_S = {"low": PERC_LOW_SPAN_S, "mid": PERC_MID_SPAN_S, "high": PERC_HIGH_SPAN_S}
 
 
 def _check_gain(gain: float) -> float:
@@ -120,6 +147,24 @@ def _check_notes(notes: Sequence[NoteEvent]) -> list[NoteEvent]:
                 raise ValueError(f"notes[{i}].{field_name}: must be finite and >= 0, got {value!r}")
         if isinstance(n.midi, bool) or not isinstance(n.midi, int) or not 0 <= n.midi <= 127:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError(f"notes[{i}].midi: must be an int in [0, 127], got {n.midi!r}")
+        if (
+            isinstance(n.velocity, bool)
+            or not math.isfinite(n.velocity)
+            or not 0.0 <= n.velocity <= 1.0
+        ):
+            raise ValueError(f"notes[{i}].velocity: must be in [0, 1], got {n.velocity!r}")
+        for bend_name, bend_value in (
+            ("bend_start_st", n.bend_start_st),
+            ("bend_end_st", n.bend_end_st),
+        ):
+            if (
+                isinstance(bend_value, bool)
+                or not math.isfinite(bend_value)
+                or not -12.0 <= bend_value <= 12.0
+            ):
+                raise ValueError(
+                    f"notes[{i}].{bend_name}: must be in [-12, 12], got {bend_value!r}"
+                )
         out.append(n)
     return sorted(out, key=lambda n: (n.start, n.midi))
 
@@ -192,6 +237,31 @@ def _note_phases(
     abs_start = origin_clock + first_sample
     anchor = abs_start if anchor_sample is None else origin_clock + anchor_sample
     return integrated_phase(abs_start + np.arange(count), hz, sr, phase0=0.0, start=anchor)
+
+
+def _bend_cycles(t: F64, hz0: float, bend_start_st: float, bend_end_st: float, dur_s: float) -> F64:
+    """Phase cycles at note-local times ``t`` (seconds) for a linear
+    semitone glide from ``bend_start_st`` to ``bend_end_st`` (relative
+    to ``hz0``) over ``dur_s``, holding the end bend afterwards.
+
+    Closed-form integral of ``hz0 * 2**((a + k t)/12)``; wow is ignored
+    inside glided notes (its +-0.6% wobble is inaudible on a percussive
+    syllable and the closed form keeps split renders exact: phase is a
+    pure function of note-local time).
+    """
+    tt = np.maximum(np.asarray(t, dtype=np.float64), 0.0)
+    slope = (bend_end_st - bend_start_st) / dur_s if dur_s > 0.0 else 0.0
+    c = math.log(2.0) * slope / 12.0
+    f_start = hz0 * (2.0 ** (bend_start_st / 12.0))
+    if abs(c) < 1e-12:
+        during = f_start * tt
+        dur_cycles = f_start * max(dur_s, 0.0)
+    else:
+        during = f_start * (np.exp(c * tt) - 1.0) / c
+        dur_cycles = f_start * (math.exp(c * max(dur_s, 0.0)) - 1.0) / c
+    f_end = hz0 * (2.0 ** (bend_end_st / 12.0))
+    after = dur_cycles + f_end * np.maximum(tt - dur_s, 0.0)
+    return np.asarray(np.where(tt <= dur_s, during, after), dtype=np.float64)  # pyright: ignore[reportUnknownArgumentType]
 
 
 def _window_overlap(onset: int, span: int, lo: int, hi: int) -> tuple[int, int]:
@@ -319,6 +389,7 @@ def render_lead(
     darkness: float = LEAD_DARKNESS_DEFAULT,
     gain: float = 1.0,
     start_sample: int = 0,
+    duty: float = LEAD_PULSE_DUTY,
 ) -> F64:
     """VINYL lead (synth-spec Hook lead): ``pulse(duty)*0.56 + tri4*0.22``,
     attack 8 ms, gated decay ``tau = max(0.22, dur*0.85)``, release tau
@@ -342,9 +413,11 @@ def render_lead(
     gain = _check_gain(gain)
     total_samples = _check_total(total_samples)
     start_sample = _check_start_sample(start_sample)
+    if float(duty) not in (0.125, 0.25, 0.5):
+        raise ValueError(f"duty: must be one of (0.125, 0.25, 0.5), got {duty!r}")
     ordered = _check_notes(notes)
     sr = float(state.sr)
-    fc = (LEAD_LP_BASE_HZ - LEAD_LP_PER_DUTY_HZ * LEAD_PULSE_DUTY) * darkness
+    fc = (LEAD_LP_BASE_HZ - LEAD_LP_PER_DUTY_HZ * float(duty)) * darkness
     origin_clock = state.t_samples - start_sample
     win_lo, win_hi = start_sample, start_sample + total_samples
 
@@ -360,19 +433,30 @@ def render_lead(
         count = seg_hi - seg_lo
         if count > 0:
             t = (np.arange(seg_lo, seg_hi, dtype=np.float64) - onset) / sr
-            phase = _note_phases(
-                state,
-                seg_lo,
-                count,
-                float(midi_hz(note.midi)),
-                origin_clock=origin_clock,
-                anchor_sample=onset,
-            )
+            if note.bend_start_st != 0.0 or note.bend_end_st != 0.0:
+                phase = _bend_cycles(
+                    t,
+                    float(midi_hz(note.midi)),
+                    note.bend_start_st,
+                    note.bend_end_st,
+                    note.duration,
+                )
+            else:
+                phase = _note_phases(
+                    state,
+                    seg_lo,
+                    count,
+                    float(midi_hz(note.midi)),
+                    origin_clock=origin_clock,
+                    anchor_sample=onset,
+                )
             tau = max(LEAD_DECAY_TAU_MIN_S, note.duration * LEAD_DECAY_DUR_FRAC)
             env = _gated_envelope(t, note.duration, LEAD_ATTACK_S, tau, LEAD_RELEASE_TAU_S)
             raw[seg_lo - win_lo : seg_hi - win_lo] += (
-                pulse(phase, LEAD_PULSE_DUTY) * LEAD_PULSE_GAIN + tri4(phase) * LEAD_TRI_GAIN
-            ) * env
+                (pulse(phase, float(duty)) * LEAD_PULSE_GAIN + tri4(phase) * LEAD_TRI_GAIN)
+                * env
+                * note.velocity
+            )
         # Echo is independent of the main segment: it can extend into a
         # window the note's own span no longer reaches.
         if echo_delay_s is not None:
@@ -381,17 +465,26 @@ def render_lead(
             echo_count = echo_hi - echo_lo
             if echo_count > 0:
                 echo_t = (np.arange(echo_lo, echo_hi, dtype=np.float64) - echo_onset) / sr
-                echo_phase = _note_phases(
-                    state,
-                    echo_lo,
-                    echo_count,
-                    float(midi_hz(note.midi)),
-                    origin_clock=origin_clock,
-                    anchor_sample=onset,
-                )
+                if note.bend_start_st != 0.0 or note.bend_end_st != 0.0:
+                    echo_phase = _bend_cycles(
+                        echo_delay_s + echo_t,
+                        float(midi_hz(note.midi)),
+                        note.bend_start_st,
+                        note.bend_end_st,
+                        note.duration,
+                    )
+                else:
+                    echo_phase = _note_phases(
+                        state,
+                        echo_lo,
+                        echo_count,
+                        float(midi_hz(note.midi)),
+                        origin_clock=origin_clock,
+                        anchor_sample=onset,
+                    )
                 echo_env = _attack_decay(echo_t, LEAD_ATTACK_S, LEAD_ECHO_TAU_S)
                 raw[echo_lo - win_lo : echo_hi - win_lo] += (
-                    pulse(echo_phase, LEAD_PULSE_DUTY) * LEAD_ECHO_GAIN * echo_env
+                    pulse(echo_phase, float(duty)) * LEAD_ECHO_GAIN * echo_env * note.velocity
                 )
     return state.lp("lead", raw, fc) * LEAD_LP_GAIN * gain
 
@@ -434,19 +527,30 @@ def render_bass(
         if count <= 0:
             continue
         t = (np.arange(seg_lo, seg_hi, dtype=np.float64) - onset) / sr
-        phase = _note_phases(
-            state,
-            seg_lo,
-            count,
-            float(midi_hz(note.midi)),
-            origin_clock=origin_clock,
-            anchor_sample=onset,
-        )
+        if note.bend_start_st != 0.0 or note.bend_end_st != 0.0:
+            phase = _bend_cycles(
+                t,
+                float(midi_hz(note.midi)),
+                note.bend_start_st,
+                note.bend_end_st,
+                note.duration,
+            )
+        else:
+            phase = _note_phases(
+                state,
+                seg_lo,
+                count,
+                float(midi_hz(note.midi)),
+                origin_clock=origin_clock,
+                anchor_sample=onset,
+            )
         tau = max(LEAD_DECAY_TAU_MIN_S, note.duration * LEAD_DECAY_DUR_FRAC)
         env = _gated_envelope(t, note.duration, LEAD_ATTACK_S, tau, LEAD_RELEASE_TAU_S)
         raw[seg_lo - win_lo : seg_hi - win_lo] += (
-            tri4(phase) * BASS_TRI_GAIN + tri4(phase * BASS_HARM_MULT) * BASS_HARM_GAIN
-        ) * env
+            (tri4(phase) * BASS_TRI_GAIN + tri4(phase * BASS_HARM_MULT) * BASS_HARM_GAIN)
+            * env
+            * note.velocity
+        )
     zi = state.lp_zi.get("bass", np.zeros(1, dtype=np.float64))
     y, zi_out = apply_lp(raw, BASS_LP_HZ, sr, zi)
     state.lp_zi["bass"] = zi_out
@@ -557,6 +661,96 @@ def render_bell(
 # --- Hiss bus ---------------------------------------------------------------
 
 
+def _check_perc_events(events: Sequence[PercEvent]) -> list[PercEvent]:
+    out: list[PercEvent] = []
+    for i, e in enumerate(events):
+        if isinstance(e.start, bool) or not math.isfinite(e.start) or e.start < 0.0:
+            raise ValueError(f"events[{i}].start: must be finite and >= 0, got {e.start!r}")
+        if e.kind not in PERC_KINDS:
+            raise ValueError(f"events[{i}].kind: must be one of {PERC_KINDS}, got {e.kind!r}")
+        if (
+            isinstance(e.velocity, bool)
+            or not math.isfinite(e.velocity)
+            or not 0.0 <= e.velocity <= 1.0
+        ):
+            raise ValueError(f"events[{i}].velocity: must be in [0, 1], got {e.velocity!r}")
+        out.append(e)
+    return sorted(out, key=lambda e: (e.start, e.kind))
+
+
+def render_percussion(
+    state: SynthState,
+    events: Sequence[PercEvent],
+    *,
+    total_samples: int,
+    gain: float = 1.0,
+    start_sample: int = 0,
+) -> F64:
+    """Source-derived percussion cues by spectral band (post-v1 source-cue).
+
+    Kinds are detection bands, not claimed drum identities: "low" is a
+    pitch-dropping tri4 thump (128->46 Hz sweep), "mid" is clocked
+    LFSR noise plus a 185 Hz tri4 body through LP 3000 Hz, "high" is
+    clocked LFSR noise through LP 7500 Hz. Each event's span truncates
+    at the next same-kind onset (no same-kind overlap), noise streams
+    are per-kind, and LP filtering runs over the whole window block —
+    together these keep split renders sample-identical to whole
+    renders under the threaded-state contract. ``velocity`` scales
+    each event. LP zi for mid/high lives in ``state.lp_zi`` under
+    ``perc_mid``/``perc_high`` (created on first use, dropped by
+    ``reset``; the bass-bus precedent).
+    """
+    gain = _check_gain(gain)
+    total_samples = _check_total(total_samples)
+    start_sample = _check_start_sample(start_sample)
+    ordered = _check_perc_events(events)
+    sr = float(state.sr)
+    win_lo, win_hi = start_sample, start_sample + total_samples
+    low_raw = np.zeros(total_samples, dtype=np.float64)
+    mid_raw = np.zeros(total_samples, dtype=np.float64)
+    high_raw = np.zeros(total_samples, dtype=np.float64)
+    for idx, event in enumerate(ordered):
+        span_s = PERC_SPAN_S[event.kind]
+        for later in ordered[idx + 1 :]:
+            if later.kind == event.kind:
+                span_s = min(span_s, later.start - event.start)
+                break
+        if span_s <= 0.0:
+            continue
+        onset = _span_samples(event.start, sr)
+        span = _span_samples(span_s, sr)
+        seg_lo, seg_hi = _window_overlap(onset, span, win_lo, win_hi)
+        count = seg_hi - seg_lo
+        if count <= 0:
+            continue
+        t = (np.arange(seg_lo, seg_hi, dtype=np.float64) - onset) / sr
+        attack = np.clip(t / PERC_ATTACK_S, 0.0, 1.0)
+        if event.kind == "low":
+            cycles = PERC_LOW_F_END_HZ * t + PERC_LOW_F_SWEEP_HZ * PERC_LOW_SWEEP_TAU_S * (
+                1.0 - np.exp(-t / PERC_LOW_SWEEP_TAU_S)
+            )
+            sig = tri4(cycles) * PERC_LOW_GAIN * exp_decay(t, PERC_LOW_TAU_S)
+            target = low_raw
+        elif event.kind == "mid":
+            noise = state.perc_mid_lfsr_state.generate(count, PERC_MID_NOISE_HZ, sr)
+            sig = (
+                noise * PERC_MID_NOISE_GAIN + tri4(t * PERC_MID_BODY_HZ) * PERC_MID_BODY_GAIN
+            ) * exp_decay(t, PERC_MID_TAU_S)
+            target = mid_raw
+        else:
+            noise = state.perc_high_lfsr_state.generate(count, PERC_HIGH_NOISE_HZ, sr)
+            sig = noise * PERC_HIGH_GAIN * exp_decay(t, PERC_HIGH_TAU_S)
+            target = high_raw
+        target[seg_lo - win_lo : seg_hi - win_lo] += sig * attack * event.velocity
+    zi_mid = state.lp_zi.get("perc_mid", np.zeros(1, dtype=np.float64))
+    mid_filt, zi_mid_out = apply_lp(mid_raw, PERC_MID_LP_HZ, sr, zi_mid)
+    state.lp_zi["perc_mid"] = zi_mid_out
+    zi_high = state.lp_zi.get("perc_high", np.zeros(1, dtype=np.float64))
+    high_filt, zi_high_out = apply_lp(high_raw, PERC_HIGH_LP_HZ, sr, zi_high)
+    state.lp_zi["perc_high"] = zi_high_out
+    return (low_raw + mid_filt + high_filt) * gain
+
+
 def hiss_seed(schedule_seed: int) -> int:
     """Derive the hiss LFSR seed from a schedule seed (never fixed/shared).
 
@@ -569,12 +763,39 @@ def hiss_seed(schedule_seed: int) -> int:
     return splitmix64(SEED_NS, schedule_seed)
 
 
-def render_hiss(state: SynthState, n_samples: int, *, gain: float = 1.0) -> F64:
+def render_hiss(
+    state: SynthState,
+    n_samples: int,
+    *,
+    gain: float = 1.0,
+    drift_period_samples: float | None = None,
+    drift_depth: float = 0.0,
+) -> F64:
     """Hiss bus: state LFSR15 @7500 -> LP 2400 *0.025 (synth-spec Hiss),
     one continuous state-threaded stream. ``gain`` is the schedule hiss
     gain; the *0.025 recipe level always applies.
+
+    Post-v1 drift: when ``drift_period_samples`` is given and
+    ``drift_depth`` > 0, the bus gain is modulated by
+    ``1 + depth*sin(2*pi*abs_sample/period)`` (absolute sample index
+    from ``state.t_samples``, so split renders stay exact and a whole
+    number of drift cycles per loop wraps seamlessly). Defaults
+    (no period / depth 0) reproduce the pre-drift render exactly.
     """
     gain = _check_gain(gain)
     n_samples = _check_total(n_samples)
+    if drift_depth < 0.0 or not math.isfinite(drift_depth):
+        raise ValueError(f"drift_depth: must be finite and >= 0, got {drift_depth!r}")
+    if drift_period_samples is not None and (
+        not math.isfinite(drift_period_samples) or drift_period_samples <= 0.0
+    ):
+        raise ValueError(
+            f"drift_period_samples: must be positive and finite, got {drift_period_samples!r}"
+        )
     raw = state.lfsr_state.generate(n_samples, HISS_CLOCK_HZ, float(state.sr))
-    return state.lp("hiss", raw, HISS_LP_HZ) * HISS_GAIN * gain
+    out = state.lp("hiss", raw, HISS_LP_HZ) * HISS_GAIN * gain
+    if drift_period_samples is not None and drift_depth > 0.0 and n_samples > 0:
+        idx = state.t_samples + np.arange(n_samples, dtype=np.float64)
+        env = 1.0 + drift_depth * np.sin(2.0 * math.pi * idx / drift_period_samples)
+        out = out * env
+    return out

@@ -172,7 +172,7 @@ def test_grid_cell_renders_and_labels(
     else:
         assert schedule.melody is None
         assert schedule.bells is not None
-        assert len(_first_unit(schedule.bells)) == 3  # quota at full energy, 8 s unit
+        assert len(_first_unit(schedule.bells, unit_s=16.0)) == 6  # quota, full-segment 16 s unit
         _assert_bell_gaps(schedule.bells, schedule.loop_length_samples / SR)
         for bell in schedule.bells:
             assert BELL_AMP_MIN <= bell.confidence <= BELL_AMP_MAX
@@ -235,18 +235,18 @@ def _bells_for_energies(energies: list[float] | None) -> SegmentSchedule:
 
 def test_bell_quota_from_slot_energy() -> None:
     full = _bells_for_energies([1.0, 1.0, 1.0, 1.0])
-    bells = _first_unit(full.bells)
-    assert [n.start for n in bells] == [0.0, 2.0, 4.0]  # js_round(0.4*8*1.0) = 3
+    bells = _first_unit(full.bells, unit_s=16.0)
+    assert [n.start for n in bells] == [0.0, 2.0, 4.0, 6.0, 8.0, 10.0]  # js_round(0.4*16*1.0) = 6
     assert all(n.confidence == pytest.approx(1.0) for n in bells)
 
     sparse = _bells_for_energies([1.0, 0.5, 0.25, 0.0])
-    bells = _first_unit(sparse.bells)
-    assert len(bells) == 1  # js_round(0.4*8*0.4375) = 1
+    bells = _first_unit(sparse.bells, unit_s=16.0)
+    assert len(bells) == 1  # js_round(0.4*16*0.21875) = 1 (energies pad with last value)
     assert bells[0].start == 0.0  # highest-energy slot wins
 
     ranked = _bells_for_energies([1.0, 0.5, 0.5, 0.5])
-    bells = _first_unit(ranked.bells)
-    assert len(bells) == 2  # js_round(0.4*8*0.625) = 2
+    bells = _first_unit(ranked.bells, unit_s=16.0)
+    assert len(bells) == 4  # js_round(0.4*16*0.5625) = 4
     assert bells[0].confidence == pytest.approx(BELL_AMP_MAX)
     assert bells[1].confidence == pytest.approx(BELL_AMP_MIN + 0.5 * (BELL_AMP_MAX - BELL_AMP_MIN))
 
@@ -254,7 +254,7 @@ def test_bell_quota_from_slot_energy() -> None:
     assert silent.bells is None and silent.melody is None
 
     defaulted = _bells_for_energies(None)
-    assert len(_first_unit(defaulted.bells)) == 3  # absent energy defaults to 1.0/bar
+    assert len(_first_unit(defaulted.bells, unit_s=16.0)) == 6  # absent energy defaults to 1.0/bar
 
 
 def test_bell_gap_filter_and_chord_tone_pitches() -> None:
@@ -267,13 +267,14 @@ def test_bell_gap_filter_and_chord_tone_pitches() -> None:
     )
     schedule = plan_track(fast, sr=SR)
     assert schedule.bells is not None
-    assert len(_first_unit(schedule.bells, unit_s=4.0)) == 1
+    assert len(_first_unit(schedule.bells, unit_s=16.0)) == 3  # gap filter keeps every other slot
     _assert_bell_gaps(schedule.bells, schedule.loop_length_samples / SR)
 
     fitted = _bells_for_energies([1.0, 1.0, 1.0, 1.0])
     assert fitted.bells is not None
-    # Slots A-min/F/C/G rotations on triads from MIDI 72 up: pcs 9, 9, 7.
-    assert [n.midi for n in _first_unit(fitted.bells)] == [81, 81, 79]
+    # Slots A-min/F/C/G rotations on triads from MIDI 72 up, preset roots
+    # continuing past the 4 hinted bars over the full-segment unit.
+    assert [n.midi for n in _first_unit(fitted.bells, unit_s=16.0)] == [81, 81, 79, 79, 72, 72]
 
     drone_sidecar = _sidecar(
         melody_source="chord-tone",
@@ -284,7 +285,14 @@ def test_bell_gap_filter_and_chord_tone_pitches() -> None:
     drone = plan_track(drone_sidecar, sr=SR)
     assert drone.bells is not None
     assert [slot.root_pc for slot in drone.slots[:4]] == [9, 9, 9, 9]
-    assert [n.midi for n in _first_unit(drone.bells)] == [81, 72, 76]  # A-min triad rotations
+    assert [n.midi for n in _first_unit(drone.bells, unit_s=16.0)] == [
+        81,
+        72,
+        76,
+        81,
+        72,
+        76,
+    ]  # A-min triad rotations over the full-segment unit
 
 
 def _rap_notes() -> tuple[NoteEvent, ...]:

@@ -2103,7 +2103,7 @@ def store_segment_stats(sidecar: "Sidecar", segment: "Segment", stats: SegmentSt
 # key disagreement), A2 edge, A3 tuning, A4 tempo confidence -- and
 # maps them onto melody_source x harmony_source -> rung. There is NO
 # speech gate and no IOI/rate input anywhere below: classifiers see
-# scores, not note timings, so a fast rap-like line with clear PCs is
+# scores, not note timings, so a fast syllabic line with clear PCs is
 # judged by its melody confidence/contour coverage alone (DESIGN
 # C-28). The 9-cell mapping and filename suffixes are FROZEN (DESIGN
 # A5/A6 appendix); only thresholds may be re-tuned, by calibration.
@@ -3105,3 +3105,140 @@ def detect_vocal_led(analysis: CoarseAnalysis) -> VocalLedEstimate:
         median_peak_ratio=median_ratio,
         frames_sampled=sampled,
     )
+
+
+# --- A7 (post-v1 source-cue): source-derived percussion cues -------------------
+# Band-split onset energy folded onto the 16th-note grid from the A4
+# tempo/bar phase. Bands are detection bands, never claimed drum
+# identities. Starter pins; calibration owner: post-v1 syllable-beat fixture.
+__all__ += [
+    "PERC_BANDS_HZ",
+    "PERC_REF_PERCENTILE",
+    "PERC_THRESHOLD_FRAC",
+    "PERC_VELOCITY_FLOOR",
+    "PercussionEvent",
+    "segment_percussion",
+    "store_segment_percussion",
+]
+
+PERC_BANDS_HZ: tuple[tuple[str, float, float], ...] = (
+    ("low", 40.0, 180.0),
+    ("mid", 300.0, 3000.0),
+    ("high", 4500.0, 10000.0),
+)
+PERC_NPERSEG = 1024
+PERC_NOVERLAP = 768
+PERC_REF_PERCENTILE = 90.0
+PERC_THRESHOLD_FRAC = 0.5
+PERC_VELOCITY_FLOOR = 0.25
+
+
+@dataclass(frozen=True)
+class PercussionEvent:
+    """One detected transient: segment-local ``start`` (seconds, on the
+    16th-note grid), spectral ``kind`` band, ``velocity`` in [0, 1]."""
+
+    start: float
+    kind: str
+    velocity: float
+
+
+def segment_percussion(
+    pcm: np.ndarray,
+    *,
+    sr: int = SAMPLE_RATE,
+    tempo_bpm: float,
+    bar_phase_s: float,
+    duration_s: float | None = None,
+) -> tuple[PercussionEvent, ...]:
+    """Detect per-band transient cues on the 16th-note grid of a segment.
+
+    STFT (n_fft 1024, hop 256) magnitude is diffed in log domain per
+    band (positive diffs summed — the A4 onset definition per band).
+    Frame times fold to the nearest 16th step of the tempo grid
+    anchored at ``bar_phase_s`` (segment-local); each (band, step)
+    keeps its peak band-onset. A step fires when its peak reaches
+    ``PERC_THRESHOLD_FRAC`` of the band's ``PERC_REF_PERCENTILE``
+    step peak; velocity is that ratio mapped into
+    ``[PERC_VELOCITY_FLOOR, 1.0]``. Event starts are the grid step
+    times clipped to [0, duration). Silent/short input returns ().
+    """
+    if sr != SAMPLE_RATE:
+        raise ValueError(f"segment_percussion expects sr={SAMPLE_RATE}, got sr={sr!r}")
+    if not math.isfinite(tempo_bpm) or tempo_bpm <= 0.0:
+        raise ValueError(f"tempo_bpm must be positive and finite, got {tempo_bpm!r}")
+    if not math.isfinite(bar_phase_s) or bar_phase_s < 0.0:
+        raise ValueError(f"bar_phase_s must be finite and >= 0, got {bar_phase_s!r}")
+    signal = np.asarray(pcm, dtype=np.float64)
+    if signal.ndim != 1:
+        raise ValueError(f"pcm expects a 1-D mono array, got shape {signal.shape}")
+    if not np.isfinite(signal).all():
+        raise ValueError("pcm expects finite samples")
+    duration = len(signal) / float(sr) if duration_s is None else float(duration_s)
+    if not math.isfinite(duration) or duration <= 0.0:
+        raise ValueError(f"duration_s must be positive and finite, got {duration_s!r}")
+    if len(signal) < PERC_NPERSEG:
+        return ()
+    freqs, times, zxx = cast(
+        "tuple[np.ndarray, np.ndarray, np.ndarray]",
+        scipy.signal.stft(  # pyright: ignore[reportUnknownMemberType]
+            signal,
+            fs=float(sr),
+            window="hann",
+            nperseg=PERC_NPERSEG,
+            noverlap=PERC_NOVERLAP,
+            boundary=None,  # pyright: ignore[reportArgumentType]  # stub too narrow
+            padded=False,
+        ),
+    )
+    magnitude = np.abs(zxx)
+    if magnitude.ndim != 2 or magnitude.shape[1] < 2:
+        return ()
+    log_mag = np.log(np.maximum(magnitude, 1e-12))
+    diffs = np.maximum(np.diff(log_mag, axis=1), 0.0)
+    frame_times = np.asarray(times, dtype=np.float64)[1:]
+    bar_s = 4.0 * 60.0 / tempo_bpm
+    step_s = bar_s / 4.0
+    events: list[PercussionEvent] = []
+    for kind, lo_hz, hi_hz in PERC_BANDS_HZ:
+        band_mask = (freqs >= lo_hz) & (freqs <= hi_hz)
+        if not band_mask.any():
+            continue
+        band_onset = diffs[band_mask].sum(axis=0)
+        step_peak: dict[int, float] = {}
+        for t, value in zip(frame_times, band_onset, strict=True):
+            step_index = int(round((float(t) - bar_phase_s) / step_s))
+            if step_index not in step_peak or float(value) > step_peak[step_index]:
+                step_peak[step_index] = float(value)
+        if not step_peak:
+            continue
+        peaks = np.asarray(list(step_peak.values()), dtype=np.float64)
+        ref = float(np.percentile(peaks, PERC_REF_PERCENTILE))
+        if not math.isfinite(ref) or ref <= 0.0:
+            continue
+        threshold = PERC_THRESHOLD_FRAC * ref
+        for step_index in sorted(step_peak):
+            value = step_peak[step_index]
+            if value < threshold:
+                continue
+            start = bar_phase_s + step_index * step_s
+            if start < 0.0 or start >= duration:
+                continue
+            velocity = float(
+                np.clip(
+                    PERC_VELOCITY_FLOOR + (1.0 - PERC_VELOCITY_FLOOR) * (value / ref),
+                    PERC_VELOCITY_FLOOR,
+                    1.0,
+                )
+            )
+            events.append(PercussionEvent(start=float(start), kind=kind, velocity=velocity))
+    kind_order = {kind: i for i, (kind, _, _) in enumerate(PERC_BANDS_HZ)}
+    events.sort(key=lambda e: (e.start, kind_order.get(e.kind, 99)))
+    return tuple(events)
+
+
+def store_segment_percussion(segment: "Segment", events: tuple[PercussionEvent, ...]) -> "Segment":
+    """Write percussion cues onto a segment record as
+    ``[[start_s, kind, velocity], ...]`` rows (sidecar A7 field)."""
+    segment.percussion = [[float(e.start), e.kind, float(e.velocity)] for e in events]
+    return segment

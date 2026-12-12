@@ -163,6 +163,7 @@ from musso.synth.voices import (
     render_bell,
     render_hiss,
     render_lead,
+    render_percussion,
 )
 from musso.transcription import NoteEvent
 
@@ -188,7 +189,13 @@ SEAM_BAND_LO_HZ = 5000.0  # synth-spec Seam: metric band (b) low edge 5 kHz (#37
 SEAM_BAND_HI_HZ = 10000.0  # synth-spec Seam: metric band (b) high edge 10 kHz (#37)
 SEAM_MAX_BAND_DBFS = -40.0  # synth-spec Seam: (b) ceiling -40 dBFS, starter (P0.8 owns)
 
-_BUS_GAINS = ("pad", "lead", "bass", "hiss")  # schedule Gains bus fields (I1, #29)
+_BUS_GAINS = (
+    "pad",
+    "lead",
+    "bass",
+    "hiss",
+    "perc",
+)  # schedule Gains bus fields (I1, #29; perc post-v1)
 
 
 def _check_seconds(name: str, value: float) -> float:
@@ -222,12 +229,17 @@ def _effective_gains(
 def _bar_seconds(schedule: SegmentSchedule) -> float:
     """Pad bar duration in seconds.
 
-    musso-cleanup: I1 freezes no tempo-in-seconds field (Tempo carries
-    ``unit_bars``/``bar_phase_s`` only), so slots are assumed to tile
-    the segment span: ``bar_s = segment_duration / total_slot_bars``
-    with bar 0 at schedule time 0. Revisit when R1 (#42) pins how bar
-    timing is stored in the schedule.
+    Post-v1 source-cue (supersedes the #36 segment-tiling derivation):
+    when the schedule carries ``tempo_bpm`` (R1 #42 made every planned
+    schedule carry it), bar duration is tempo-true —
+    ``240 / tempo_bpm`` — so chord slots, melody units and the loop
+    length all share one bar grid. Hand-built legacy schedules
+    without a bpm keep the #36 fallback: slots tile the segment span
+    (``segment_duration / total_slot_bars``), bar 0 at schedule time 0.
     """
+    bpm = schedule.tempo.tempo_bpm
+    if bpm is not None and bpm > 0.0:
+        return 240.0 / bpm
     total_bars = max(slot.start_bar + slot.dur_bars for slot in schedule.slots)
     segment_s = schedule.segment.end_s - schedule.segment.start_s
     return segment_s / total_bars
@@ -413,6 +425,7 @@ def render_range(
         darkness=schedule.lead_darkness,
         gain=gains["lead"],
         start_sample=n0,
+        duty=schedule.lead_duty,
     )
     mix = mix + render_bass(
         out,
@@ -432,7 +445,24 @@ def render_range(
             start_sample=n0,
             amps=[note.confidence for note in schedule.bells],
         )
-    mix = mix + render_hiss(out, count, gain=gains["hiss"])
+    if schedule.percussion:
+        mix = mix + render_percussion(
+            out,
+            schedule.percussion,
+            total_samples=count,
+            gain=gains["perc"],
+            start_sample=n0,
+        )
+    drift_period: float | None = None
+    if schedule.tempo.tempo_bpm is not None and schedule.hiss_drift_depth > 0.0:
+        drift_period = schedule.hiss_drift_period_samples
+    mix = mix + render_hiss(
+        out,
+        count,
+        gain=gains["hiss"],
+        drift_period_samples=drift_period,
+        drift_depth=schedule.hiss_drift_depth,
+    )
     out.t_samples += count
     return np.asarray(mix, dtype=np.float32), out
 
@@ -1021,23 +1051,19 @@ def _gated_schedule(
 def _with_join_slot(schedule: SegmentSchedule, next_schedule: SegmentSchedule) -> SegmentSchedule:
     """Append the next track's first slot so the pad morphs into its chord.
 
-    The segment span grows by the appended slot's bars proportionately,
-    keeping ``_bar_seconds`` (segment span / total slot bars) unchanged,
-    so every existing slot keeps its sample timing and the outgoing
-    track's last slot morphs (ordinary synth-spec Pad morph) into the
-    incoming chord over its final ``PAD_MORPH_S``. Only the first slot
-    (lowest ``start_bar``) of ``next_schedule`` is borrowed.
+    Bar timing is tempo-derived (``_bar_seconds``), so appending the
+    slot leaves every existing slot's sample timing unchanged and the
+    outgoing track's last slot morphs (ordinary synth-spec Pad morph)
+    into the incoming chord over its final ``PAD_MORPH_S``. Only the
+    first slot (lowest ``start_bar``) of ``next_schedule`` is borrowed.
     """
     total_bars = max(slot.start_bar + slot.dur_bars for slot in schedule.slots)
     first = min(next_schedule.slots, key=lambda slot: slot.start_bar)
     appended = Slot(total_bars, first.dur_bars, first.root_pc, first.quality, first.extensions)
-    segment_s = schedule.segment.end_s - schedule.segment.start_s
-    new_end_s = schedule.segment.start_s + segment_s * (total_bars + first.dur_bars) / total_bars
-    return replace(
-        schedule,
-        segment=replace(schedule.segment, end_s=new_end_s),
-        slots=(*schedule.slots, appended),
-    )
+    # Post-v1: bar timing is tempo-derived (see _bar_seconds), so the
+    # appended slot needs no segment-span rescaling to keep existing
+    # slot timings unchanged.
+    return replace(schedule, slots=(*schedule.slots, appended))
 
 
 def _render_master_segment(
