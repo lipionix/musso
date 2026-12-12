@@ -13,10 +13,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave as wave_mod
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TextIO, cast
 
+import numpy as np
 import pytest
 from _pytest.monkeypatch import MonkeyPatch
 from helpers import read_wav_pcm, write_tone_wav
@@ -175,6 +177,47 @@ def test_upload_returns_id_peaks_and_range_preview(
     assert status == 206
     assert headers["content-range"].startswith("bytes 0-99/")
     assert len(body) == 100
+
+
+def test_preview_is_stereo_44k(ui_server: tuple[str, object], tmp_path: Path) -> None:
+    base, _ = ui_server
+    stereo = tmp_path / "stereo.wav"
+    rate = 44100
+    t = np.arange(rate * 12) / rate
+    left = (0.4 * np.sin(2 * np.pi * 440 * t) * 32767).astype("<i2")
+    right = (0.2 * np.sin(2 * np.pi * 220 * t) * 32767).astype("<i2")
+    interleaved = np.empty(left.size * 2, dtype="<i2")
+    interleaved[0::2] = left
+    interleaved[1::2] = right
+    with wave_mod.open(str(stereo), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(interleaved.tobytes())
+
+    track_id = _upload_track(base, stereo)
+    status, _, body = _request(f"{base}/api/tracks/{track_id}/audio")
+    assert status == 200
+    with wave_mod.open(io.BytesIO(body)) as wav:
+        assert wav.getnchannels() == 2
+        assert wav.getframerate() == 44100
+        assert wav.getsampwidth() == 2
+
+
+def test_page_has_custom_result_player(ui_server: tuple[str, object]) -> None:
+    base, _ = ui_server
+    status, _, body = _request(base + "/")
+    assert status == 200
+    for marker in (
+        b'id="resultPlayBtn"',
+        b'id="resultSeek"',
+        b'id="resultTime"',
+        b'id="resultVol"',
+        b'id="resultLoopBtn"',
+        b'id="fragVol"',
+    ):
+        assert marker in body, marker
+    assert b'<audio id="resultAudio" controls' not in body
 
 
 def test_upload_corrupt_is_400(ui_server: tuple[str, object], tmp_path: Path) -> None:
