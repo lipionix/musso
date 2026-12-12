@@ -11,6 +11,7 @@ analysis = ["librosa==1.0.1"]
 
 [project.scripts]
 musso = "musso.cli:main"
+musso-ui = "musso.ui:main"
 
 [dependency-groups]
 dev = ["pytest", "ruff", "pyright"]

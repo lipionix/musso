@@ -83,3 +83,7 @@ grep the symbol, or read the section banners in large modules).
 ## musso.transcription (`src/musso/transcription.py`)
 
 - Public symbols: DualSourceSelection, DualSourceTranscription, NoteEvent, ProcessedLine, RmvpeContour, RmvpeTranscription, Transcription, contour_from_sidecar, contour_to_sidecar, dual_source_agreement, median_filter_rmvpe_f0, melody_confidence, notes_from_rmvpe_f0, notes_from_rmvpe_syllables, postprocess, rmvpe_contour, rmvpe_f0_track, rmvpe_model_path, select_dual_source, transcribe, transcribe_dual_source, transcribe_rmvpe, transcription_cache_key, velocities_from_pcm, verify_rmvpe_model
+
+## musso.ui (`src/musso/ui.py`)
+
+- Public symbols: create_server, main

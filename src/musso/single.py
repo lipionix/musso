@@ -46,8 +46,11 @@ import numpy as np
 
 from musso import cache as cache_mod
 from musso.analysis import (
+    EDGE_FRACTION,
     WHOLE_FILE_MAX_S,
+    CoarseAnalysis,
     RefinedTempo,
+    WholeTrackKeyAnalysis,
     analyze_coarse,
     analyze_tonic_tuning,
     bass_hint_agreement_from_hints,
@@ -118,6 +121,7 @@ __all__ = [
 ]
 
 FALLBACK_SEGMENT_S = 24.0  # >=32 s with an empty A2 search: first 24 s (V0 wiring)
+USER_SEGMENT_MIN_S = 8.0  # DESIGN segment span floor; short tracks clamp to whole file
 _PHRASE_KEY = "r4_phrase"
 _PITCH_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 _SKIPPED_DECODE = (DecodeCorruptError, DecodeSilenceError, DecodeTooShortError)
@@ -231,12 +235,125 @@ class PrepareOutcome:
     elapsed_s: float = 0.0
 
 
+def _validate_custom_segment(
+    segment: tuple[float, float], duration_s: float
+) -> tuple[float, float]:
+    """Clamp/validate a user segment against the proven 8-32 s envelope.
+
+    Short tracks (< 8 s, decode floor is 6 s) admit only the whole file.
+    Bounds within 1e-6 s of the edges clamp instead of refusing.
+    """
+    raw_start, raw_end = segment
+    for name, value in (("start_s", raw_start), ("end_s", raw_end)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise SingleTrackError(f"invalid segment: {name} must be a number, got {value!r}")
+        if not math.isfinite(float(value)):
+            raise SingleTrackError(f"invalid segment: {name} must be finite, got {value!r}")
+    start = float(raw_start)
+    end = float(raw_end)
+    if start < -1e-6 or end > duration_s + 1e-6 or end <= start:
+        raise SingleTrackError(
+            f"invalid segment {start:.2f}-{end:.2f}s for a {duration_s:.2f}s track"
+        )
+    start = min(max(start, 0.0), duration_s)
+    end = min(max(end, 0.0), duration_s)
+    min_len = min(USER_SEGMENT_MIN_S, duration_s)
+    max_len = min(WHOLE_FILE_MAX_S, duration_s)
+    length = end - start
+    if length < min_len - 1e-9 or length > max_len + 1e-9:
+        raise SingleTrackError(
+            f"invalid segment {start:.2f}-{end:.2f}s: length must be "
+            f"{min_len:.1f}-{max_len:.1f}s for a {duration_s:.2f}s track"
+        )
+    return start, end
+
+
+def _load_scaffold(
+    decoded: DecodeResult, resolved_cache: Path, *, report: TextIO | None = None
+) -> Sidecar | None:
+    """Loose cached-sidecar loader for staging: tonic + duration match only."""
+    path = sidecar_path(resolved_cache, decoded.pcm_hash)
+    if not path.is_file():
+        return None
+    sidecar = load_or_discard(path, report=report)
+    if sidecar is None or sidecar.tonic is None:
+        return None
+    if abs(sidecar.duration_s - decoded.duration_s) > 1e-6:
+        return None
+    return sidecar
+
+
+def _build_custom_segment(
+    decoded: DecodeResult,
+    resolved_cache: Path,
+    say: Callable[[str], None],
+    *,
+    start_s: float,
+    end_s: float,
+    progress: Callable[[str], None] | None = None,
+    stem: str = "",
+    report_stream: TextIO | None = None,
+) -> tuple[Sidecar, SidecarSegment, ProcessedLine, bool]:
+    """Stage a user segment on an in-memory sidecar copy; never saves it.
+
+    Whole-track scaffold comes from the cache when usable (loose loader),
+    else a cold head; coarse/key/vocal-led are always recomputed because
+    the sidecar stores neither the analysis tonic estimate nor vocal flag.
+    The user record leads the staging segment list so ``plan_track``
+    first-match selection picks it over an identical auto record.
+    """
+    scaffold = _load_scaffold(decoded, resolved_cache, report=report_stream)
+    if scaffold is not None:
+        say(f"cache: sidecar scaffold hit ({decoded.pcm_hash[:16]}...), computing user segment")
+    else:
+        say("cache: sidecar miss, computing analysis")
+    head = _whole_track_head(
+        decoded.pcm,
+        decoded.sample_rate,
+        decoded.pcm_hash,
+        decoded.duration_s,
+        decoded.peaks,
+        say,
+    )
+    base = scaffold if scaffold is not None else head.sidecar
+    staging = replace(base, segments=[*base.segments], chosen=dict(base.chosen))
+    duration = decoded.duration_s
+    edge = start_s < EDGE_FRACTION * duration or end_s > (1.0 - EDGE_FRACTION) * duration
+    record = staging.append_segment(start_s, end_s, source="user", edge=edge)
+    staging.segments.pop()
+    staging.segments.insert(0, record)
+    phrase = _segment_tail(
+        decoded.pcm,
+        decoded.sample_rate,
+        staging,
+        record,
+        key=head.key,
+        vocal_led_fired=head.vocal_led_fired,
+        say=say,
+        report_stream=report_stream,
+        progress=progress,
+        stem=stem,
+    )
+    staging.chosen["chosen_segment"] = {
+        "start_s": start_s,
+        "end_s": end_s,
+        "edge": edge,
+        "score": None,
+        "centroid_hz": None,
+    }
+    staging.chosen[_PHRASE_KEY] = _phrase_to_chosen(phrase)
+    if scaffold is None and head.tonic_fallback:
+        say("warning: tonic undetermined; assuming C major")
+    return staging, record, phrase, scaffold is not None
+
+
 def prepare_track(
     input_path: str | Path,
     *,
     report: TextIO | None = None,
     cache_dir: Path | None = None,
     progress: Callable[[str], None] | None = None,
+    segment: tuple[float, float] | None = None,
 ) -> PreparedTrack:
     """Decode once, reuse/build the sidecar analysis, plan one track.
 
@@ -253,6 +370,12 @@ def prepare_track(
     workers — including same-hash duplicates — never race a tmp file.
     ORT sessions are per-process (created inside each worker), with
     ``intra_op_num_threads=1`` already pinned in transcription.
+
+    ``segment=(start_s, end_s)`` stages a user-selected reference fragment
+    on an in-memory copy of the sidecar (``source="user"`` record, segment
+    tail recomputed for those bounds): the on-disk sidecar and the auto
+    choice are never touched. Invalid bounds raise
+    :class:`SingleTrackError` before any analysis runs.
     """
     stream = sys.stderr if report is None else report
 
@@ -265,18 +388,42 @@ def prepare_track(
     track_started = time.perf_counter()
     with _stage(progress, stem, "decode"), _file_lock(resolved_cache / "decode.lock"):
         decoded = decode_once(input_path, cache_dir=cache_dir)
+    validated_segment = (
+        _validate_custom_segment(segment, decoded.duration_s) if segment is not None else None
+    )
     hash_lock = cache_mod.by_pcm_hash_dir(resolved_cache) / f"{decoded.pcm_hash}.lock"
+    from_cache = False
     with _file_lock(hash_lock):
-        cached = _load_cached(decoded, resolved_cache, report=stream)
-        if cached is not None:
-            sidecar, record, phrase = cached
-            say(f"cache: sidecar hit ({decoded.pcm_hash[:16]}...), reusing analysis")
-        else:
-            say("cache: sidecar miss, computing analysis")
+        if validated_segment is not None:
+            seg_start, seg_end = validated_segment
             with _stage(progress, stem, "analysis"):
-                sidecar, record, phrase = _build_sidecar(
-                    decoded, resolved_cache, say, progress=progress, stem=stem, report_stream=stream
+                sidecar, record, phrase, from_cache = _build_custom_segment(
+                    decoded,
+                    resolved_cache,
+                    say,
+                    start_s=seg_start,
+                    end_s=seg_end,
+                    progress=progress,
+                    stem=stem,
+                    report_stream=stream,
                 )
+        else:
+            cached = _load_cached(decoded, resolved_cache, report=stream)
+            if cached is not None:
+                sidecar, record, phrase = cached
+                from_cache = True
+                say(f"cache: sidecar hit ({decoded.pcm_hash[:16]}...), reusing analysis")
+            else:
+                say("cache: sidecar miss, computing analysis")
+                with _stage(progress, stem, "analysis"):
+                    sidecar, record, phrase = _build_sidecar(
+                        decoded,
+                        resolved_cache,
+                        say,
+                        progress=progress,
+                        stem=stem,
+                        report_stream=stream,
+                    )
     with _stage(progress, stem, "plan"):
         schedule = plan_track(sidecar, phrase)
     if progress is not None:
@@ -289,7 +436,7 @@ def prepare_track(
         record=record,
         phrase=phrase,
         schedule=schedule,
-        from_cache=cached is not None,
+        from_cache=from_cache,
     )
 
 
@@ -572,19 +719,26 @@ def _load_cached(
     return sidecar, record, phrase
 
 
-def _build_sidecar(
-    decoded: DecodeResult,
-    resolved_cache: Path,
+@dataclass(frozen=True)
+class _WholeTrackHead:
+    """Whole-track scaffold + analysis projections shared by both paths."""
+
+    sidecar: Sidecar
+    coarse: CoarseAnalysis
+    key: WholeTrackKeyAnalysis
+    vocal_led_fired: bool
+    tonic_fallback: bool
+
+
+def _whole_track_head(
+    pcm: np.ndarray,
+    sr: int,
+    pcm_hash: str,
+    duration_s: float,
+    peaks: np.ndarray,
     say: Callable[[str], None],
-    *,
-    progress: Callable[[str], None] | None = None,
-    stem: str = "",
-    report_stream: TextIO | None = None,
-) -> tuple[Sidecar, SidecarSegment, ProcessedLine]:
-    """Cold path: A1-A6 over the decoded PCM, persisted to the sidecar cache."""
-    report = say
-    pcm = decoded.pcm
-    sr = decoded.sample_rate
+) -> _WholeTrackHead:
+    """Coarse analysis, tonic/tuning, vocal-led flag, empty segment scaffold."""
     coarse = analyze_coarse(pcm, sample_rate=sr)
     key = analyze_tonic_tuning(coarse)
 
@@ -593,7 +747,7 @@ def _build_sidecar(
     # Pure read of the coarse analysis — silent tracks keep the v1 path.
     vocal_led = detect_vocal_led(coarse)
     if vocal_led.fired:
-        report(
+        say(
             f"vocal-led track detected (median peak ratio "
             f"{vocal_led.median_peak_ratio:.3f}); dual-source transcription "
             f"+ vocal-term segment scoring"
@@ -629,12 +783,41 @@ def _build_sidecar(
         )
 
     sidecar = Sidecar(
-        pcm_hash=decoded.pcm_hash,
-        duration_s=decoded.duration_s,
-        peaks=[(float(row[0]), float(row[1])) for row in decoded.peaks],
+        pcm_hash=pcm_hash,
+        duration_s=duration_s,
+        peaks=[(float(row[0]), float(row[1])) for row in peaks],
         tuning_cents=key.tuning_cents,
         tonic=tonic,
     )
+    return _WholeTrackHead(
+        sidecar=sidecar,
+        coarse=coarse,
+        key=key,
+        vocal_led_fired=vocal_led.fired,
+        tonic_fallback=tonic_fallback,
+    )
+
+
+def _build_sidecar(
+    decoded: DecodeResult,
+    resolved_cache: Path,
+    say: Callable[[str], None],
+    *,
+    progress: Callable[[str], None] | None = None,
+    stem: str = "",
+    report_stream: TextIO | None = None,
+) -> tuple[Sidecar, SidecarSegment, ProcessedLine]:
+    """Cold path: whole-track head, auto segment choice, segment tail.
+
+    Persists the result to the sidecar cache (the only save site). The
+    segment-local work itself lives in :func:`_segment_tail`, shared with
+    the staged user-segment path in :func:`prepare_track`.
+    """
+    pcm = decoded.pcm
+    sr = decoded.sample_rate
+    head = _whole_track_head(pcm, sr, decoded.pcm_hash, decoded.duration_s, decoded.peaks, say)
+    sidecar = head.sidecar
+    coarse = head.coarse
 
     # Segment choice (C-11 whole-file rule, else A2 rank-1).
     if decoded.duration_s < WHOLE_FILE_MAX_S:
@@ -647,7 +830,7 @@ def _build_sidecar(
             "centroid_hz": None,
         }
     else:
-        if vocal_led.fired:
+        if head.vocal_led_fired:
             ranked_vocal = segment_candidates_with_vocal_from_pcm(coarse, pcm, sample_rate=sr)
             chosen = store_segment_candidates(
                 sidecar,
@@ -673,6 +856,44 @@ def _build_sidecar(
                 for item in sidecar.segments
                 if item.start_s == chosen.start_s and item.end_s == chosen.end_s
             )
+    phrase = _segment_tail(
+        pcm,
+        sr,
+        sidecar,
+        record,
+        key=head.key,
+        vocal_led_fired=head.vocal_led_fired,
+        say=say,
+        report_stream=report_stream,
+        progress=progress,
+        stem=stem,
+    )
+    sidecar.chosen[_PHRASE_KEY] = _phrase_to_chosen(phrase)
+    if head.tonic_fallback:
+        say("warning: tonic undetermined; assuming C major")
+    save_sidecar(sidecar, base=resolved_cache)
+    return sidecar, record, phrase
+
+
+def _segment_tail(
+    pcm: np.ndarray,
+    sr: int,
+    sidecar: Sidecar,
+    record: SidecarSegment,
+    *,
+    key: WholeTrackKeyAnalysis,
+    vocal_led_fired: bool,
+    say: Callable[[str], None],
+    report_stream: TextIO | None = None,
+    progress: Callable[[str], None] | None = None,
+    stem: str = "",
+) -> ProcessedLine:
+    """Segment-local A4-A6 tail for one appended record; returns the phrase.
+
+    Mutates ``record`` (and identity-checked stores on ``sidecar``) exactly
+    as the auto path always did. Phrase storage and saving stay with the
+    caller so a staged user segment never reaches the on-disk sidecar.
+    """
     segment_duration_s = record.end_s - record.start_s
 
     # A4 flux tempo on the segment, then A4b refinement from BP notes.
@@ -686,7 +907,7 @@ def _build_sidecar(
     with _stage(progress, stem, "transcription"):
         _slow_stage_hook()
         transcription = transcribe(chunk, sr, report=report_stream)
-        if vocal_led.fired and transcription is not None:
+        if vocal_led_fired and transcription is not None:
             # Dual-source selection (#157/#27): BP posteriorgram/stats stay
             # (DESIGN §7 shared inference); only the note line is replaced
             # by the selection. RMVPE unavailable -> empty line -> selection
@@ -706,9 +927,7 @@ def _build_sidecar(
                 if selection.notes and selection.source == RMVPE_SOURCE_TYPE
                 else None
             )
-            report(
-                f"dual-source selection: {selection.source} (agreement {selection.agreement:.3f})"
-            )
+            say(f"dual-source selection: {selection.source} (agreement {selection.agreement:.3f})")
 
     if transcription is not None and transcription.notes:
         # Post-v1 source-cue: per-note rendered velocity from source PCM
@@ -757,7 +976,7 @@ def _build_sidecar(
         bass_agreement = bass_hint_agreement_from_hints(stats.bass_root_hints)
         key_disagreement = stats.key_disagreement
     else:
-        report("warning: transcription unavailable; degrading per confidence grid")
+        say("warning: transcription unavailable; degrading per confidence grid")
         store_refined_tempo(
             record,
             RefinedTempo(estimate=flux, source="flux", flux_estimate=flux),
@@ -789,11 +1008,7 @@ def _build_sidecar(
         tempo_confidence=winner.tempo_confidence,
     )
     store_confidence_grid(sidecar, record, grid)
-    sidecar.chosen[_PHRASE_KEY] = _phrase_to_chosen(phrase)
-    if tonic_fallback:
-        report("warning: tonic undetermined; assuming C major")
-    save_sidecar(sidecar, base=resolved_cache)
-    return sidecar, record, phrase
+    return phrase
 
 
 def _write_wav(path: Path, pcm: np.ndarray, sample_rate: int) -> None:
@@ -812,10 +1027,26 @@ def _write_wav(path: Path, pcm: np.ndarray, sample_rate: int) -> None:
             tmp.unlink()
 
 
-def _artifact_paths(cache_base: Path, pcm_hash: str) -> tuple[Path, Path]:
-    """Rendered-WAV + report-meta cache paths beside the sidecar."""
+def _artifact_paths(
+    cache_base: Path, pcm_hash: str, segment_key: str | None = None
+) -> tuple[Path, Path]:
+    """Rendered-WAV + report-meta cache paths beside the sidecar.
+
+    Auto records keep the legacy ``<pcm_hash>`` key; user records carry a
+    segment-suffixed key so two fragments of one track never share a WAV.
+    """
     directory = cache_mod.by_pcm_hash_dir(cache_base)
-    return directory / f"{pcm_hash}.wav", directory / f"{pcm_hash}.render.json"
+    key = segment_key if segment_key is not None else pcm_hash
+    return directory / f"{key}.wav", directory / f"{key}.render.json"
+
+
+def _segment_artifact_key(pcm_hash: str, record: SidecarSegment, sr: int) -> str | None:
+    """Segment-suffixed artifact key for user records, else ``None`` (legacy)."""
+    if record.source != "user":
+        return None
+    lo = int(round(record.start_s * sr))
+    hi = int(round(record.end_s * sr))
+    return f"{pcm_hash}-{lo}-{hi}"
 
 
 def _read_wav_pcm(path: Path, expected_sr: int) -> np.ndarray | None:
@@ -835,9 +1066,17 @@ def _read_wav_pcm(path: Path, expected_sr: int) -> np.ndarray | None:
     return pcm.copy() if pcm.size else None
 
 
-def _load_artifact(cache_base: Path, pcm_hash: str, *, sr: int) -> tuple[np.ndarray, str] | None:
+def _load_artifact(
+    cache_base: Path,
+    pcm_hash: str,
+    *,
+    sr: int,
+    segment_key: str | None = None,
+    start_s: float | None = None,
+    end_s: float | None = None,
+) -> tuple[np.ndarray, str] | None:
     """Cached render on a valid hit: ``(pcm, hook report line)`` else ``None``."""
-    wav_path, meta_path = _artifact_paths(cache_base, pcm_hash)
+    wav_path, meta_path = _artifact_paths(cache_base, pcm_hash, segment_key)
     if not wav_path.is_file() or not meta_path.is_file():
         return None
     try:
@@ -849,6 +1088,18 @@ def _load_artifact(cache_base: Path, pcm_hash: str, *, sr: int) -> tuple[np.ndar
     meta = cast(dict[str, object], meta_obj)
     if meta.get("sr") != sr:
         return None
+    if segment_key is not None:
+        if meta.get("source") != "user":
+            return None
+        for field, expected in (("start_s", start_s), ("end_s", end_s)):
+            value = meta.get(field)
+            if (
+                expected is None
+                or isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or abs(float(value) - expected) > 1e-6
+            ):
+                return None
     grid_label = meta.get("grid_label")
     if grid_label is not None and not isinstance(grid_label, str):
         return None
@@ -875,9 +1126,17 @@ def _load_artifact(cache_base: Path, pcm_hash: str, *, sr: int) -> tuple[np.ndar
     return pcm, line
 
 
-def _store_artifact(cache_base: Path, pcm_hash: str, rendered: RenderedTrack) -> None:
+def _store_artifact(
+    cache_base: Path,
+    pcm_hash: str,
+    rendered: RenderedTrack,
+    *,
+    segment_key: str | None = None,
+    start_s: float | None = None,
+    end_s: float | None = None,
+) -> None:
     """Cache the rendered WAV + the fields its stderr report line needs."""
-    wav_path, meta_path = _artifact_paths(cache_base, pcm_hash)
+    wav_path, meta_path = _artifact_paths(cache_base, pcm_hash, segment_key)
     sr = rendered.sr
     _write_wav(wav_path, rendered.pcm, sr)
     meta: dict[str, object] = {
@@ -889,6 +1148,9 @@ def _store_artifact(cache_base: Path, pcm_hash: str, rendered: RenderedTrack) ->
         "gr_db": float(rendered.gain_reduction_db),
         "tp_db": float(rendered.post_crush_true_peak_dbfs),
         "seam_passed": bool(rendered.seam.passed),
+        "source": "user" if segment_key is not None else "auto",
+        "start_s": float(start_s) if start_s is not None else None,
+        "end_s": float(end_s) if end_s is not None else None,
     }
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = meta_path.with_name(meta_path.name + ".tmp")
@@ -908,6 +1170,7 @@ def run_single_track(
     report: TextIO | None = None,
     cache_dir: Path | None = None,
     prepared: PreparedTrack | None = None,
+    segment: tuple[float, float] | None = None,
 ) -> Path:
     """Render one input file to its standalone loop; return the output path.
 
@@ -929,16 +1192,26 @@ def run_single_track(
 
     if prepared is None:
         try:
-            prepared = prepare_track(input_path, report=stream, cache_dir=cache_dir)
+            prepared = prepare_track(
+                input_path, report=stream, cache_dir=cache_dir, segment=segment
+            )
         except DecodeError as exc:
             raise SingleTrackError(str(exc)) from exc
 
     sidecar, record, phrase = prepared.sidecar, prepared.record, prepared.phrase
     schedule = prepared.schedule
     resolved_cache = cache_dir if cache_dir is not None else cache_mod.cache_dir()
+    segment_key = _segment_artifact_key(prepared.pcm_hash, prepared.record, schedule.sr)
     artifact = (
-        _load_artifact(resolved_cache, prepared.pcm_hash, sr=schedule.sr)
-        if prepared.from_cache
+        _load_artifact(
+            resolved_cache,
+            prepared.pcm_hash,
+            sr=schedule.sr,
+            segment_key=segment_key,
+            start_s=prepared.record.start_s,
+            end_s=prepared.record.end_s,
+        )
+        if prepared.from_cache or segment_key is not None
         else None
     )
     rendered_pcm: np.ndarray
@@ -953,7 +1226,14 @@ def run_single_track(
         rendered_pcm = rendered.pcm
         rendered_sr = rendered.sr
         try:
-            _store_artifact(resolved_cache, prepared.pcm_hash, rendered)
+            _store_artifact(
+                resolved_cache,
+                prepared.pcm_hash,
+                rendered,
+                segment_key=segment_key,
+                start_s=prepared.record.start_s,
+                end_s=prepared.record.end_s,
+            )
         except OSError as exc:
             say(f"warning: could not cache rendered artifact: {exc}")
     rung = schedule.rung if schedule.rung is not None else "L2"
@@ -969,7 +1249,7 @@ def run_single_track(
     tonic = sidecar.tonic
     tonic_name = _PITCH_NAMES[tonic.tonic_pc] if tonic is not None else "?"
     tonic_mode = tonic.mode if tonic is not None else "?"
-    whole = prepared.duration_s < WHOLE_FILE_MAX_S
+    whole = record.start_s == 0.0 and abs(record.end_s - prepared.duration_s) < 1e-9
     say(
         f"segment: {_fmt_hms(record.start_s)}–{_fmt_hms(record.end_s)} "
         f"({record.start_s:.2f}-{record.end_s:.2f} s{', whole file' if whole else ''})  "
