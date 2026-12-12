@@ -59,10 +59,12 @@ from musso.analysis import (
     refine_tempo,
     segment_candidates,
     segment_candidates_with_vocal_from_pcm,
+    segment_percussion,
     segment_stats,
     store_confidence_grid,
     store_refined_tempo,
     store_segment_candidates,
+    store_segment_percussion,
     store_segment_stats,
 )
 from musso.decode import (
@@ -90,14 +92,17 @@ from musso.sidecar import (
 from musso.synth import HOOK_SKETCH_LABEL, TARGET_I_LUFS, render_track
 from musso.synth.render import RenderedTrack
 from musso.transcription import (
+    RMVPE_SOURCE_TYPE,
     NoteEvent,
     ProcessedLine,
     contour_from_sidecar,
     contour_to_sidecar,
+    notes_from_rmvpe_syllables,
     postprocess,
     select_dual_source,
     transcribe,
     transcribe_rmvpe,
+    velocities_from_pcm,
 )
 from musso.transcription import (
     melody_confidence as melody_confidence_score,
@@ -442,9 +447,16 @@ def _chosen_record(sidecar: Sidecar) -> SidecarSegment | None:
     return min(sidecar.segments, key=rank_key) if sidecar.segments else None
 
 
+def _phrase_note_row(note: NoteEvent) -> list[object]:
+    row: list[object] = [note.start, note.duration, note.midi, note.confidence]
+    if note.velocity != 1.0 or note.bend_start_st != 0.0 or note.bend_end_st != 0.0:
+        row.extend([note.velocity, note.bend_start_st, note.bend_end_st])
+    return row
+
+
 def _phrase_to_chosen(phrase: ProcessedLine) -> dict[str, object]:
     return {
-        "notes": [[note.start, note.duration, note.midi, note.confidence] for note in phrase.notes],
+        "notes": [_phrase_note_row(note) for note in phrase.notes],
         "phrase_len_s": phrase.phrase_len_s,
         "transpose_st": phrase.transpose_st,
         "min_gap_s": phrase.min_gap_s,
@@ -481,17 +493,26 @@ def _phrase_from_chosen(chosen: dict[str, object]) -> ProcessedLine | None:
         return None
     notes: list[NoteEvent] = []
     for row in cast(list[object], notes_raw):
-        if not isinstance(row, list) or len(cast(list[object], row)) != 4:
+        if not isinstance(row, list) or len(cast(list[object], row)) not in (4, 7):
             return None
         values = cast(list[object], row)
-        start, duration, midi, confidence = values
+        start, duration, midi, confidence = values[:4]
+        velocity: object = values[4] if len(values) == 7 else 1.0
+        bend_start: object = values[5] if len(values) == 7 else 0.0
+        bend_end: object = values[6] if len(values) == 7 else 0.0
         if (
             isinstance(start, bool)
             or isinstance(duration, bool)
             or isinstance(confidence, bool)
+            or isinstance(velocity, bool)
+            or isinstance(bend_start, bool)
+            or isinstance(bend_end, bool)
             or not isinstance(start, (int, float))
             or not isinstance(duration, (int, float))
             or not isinstance(confidence, (int, float))
+            or not isinstance(velocity, (int, float))
+            or not isinstance(bend_start, (int, float))
+            or not isinstance(bend_end, (int, float))
             or isinstance(midi, bool)
             or not isinstance(midi, int)
             or not 0 <= midi <= 127
@@ -501,6 +522,12 @@ def _phrase_from_chosen(chosen: dict[str, object]) -> ProcessedLine | None:
             or float(duration) < 0.0
             or not math.isfinite(float(confidence))
             or float(confidence) < 0.0
+            or not math.isfinite(float(velocity))
+            or not 0.0 <= float(velocity) <= 1.0
+            or not math.isfinite(float(bend_start))
+            or not -12.0 <= float(bend_start) <= 12.0
+            or not math.isfinite(float(bend_end))
+            or not -12.0 <= float(bend_end) <= 12.0
         ):
             return None
         notes.append(
@@ -509,6 +536,9 @@ def _phrase_from_chosen(chosen: dict[str, object]) -> ProcessedLine | None:
                 duration=float(duration),
                 midi=int(midi),
                 confidence=float(confidence),
+                velocity=float(velocity),
+                bend_start_st=float(bend_start),
+                bend_end_st=float(bend_end),
             )
         )
     return ProcessedLine(
@@ -652,6 +682,7 @@ def _build_sidecar(
     chunk = pcm[lo:hi]
     if chunk.size == 0:
         raise SingleTrackError(f"empty segment {record.start_s}-{record.end_s} s has no audio")
+    selection_confidence: float | None = None
     with _stage(progress, stem, "transcription"):
         _slow_stage_hook()
         transcription = transcribe(chunk, sr, report=report_stream)
@@ -659,14 +690,38 @@ def _build_sidecar(
             # Dual-source selection (#157/#27): BP posteriorgram/stats stay
             # (DESIGN §7 shared inference); only the note line is replaced
             # by the selection. RMVPE unavailable -> empty line -> selection
-            # falls back to the BP notes unchanged.
+            # falls back to the BP notes unchanged. Post-v1 source-cue: the
+            # RMVPE line is segmented into syllables (voicing-gap splits +
+            # per-syllable bends) instead of pitch-jump notes, so same-pitch
+            # flow keeps its syllable onsets instead of merging into bars.
             rmvpe = transcribe_rmvpe(chunk, sr, report=report_stream)
-            rm_notes = () if rmvpe is None else rmvpe.notes
+            if rmvpe is None:
+                rm_notes = ()
+            else:
+                rm_notes = notes_from_rmvpe_syllables(rmvpe.contour.f0_hz, rmvpe.contour.voicing)
             selection = select_dual_source(transcription.notes, rm_notes, vocal_led=True)
             transcription = replace(transcription, notes=selection.notes)
+            selection_confidence = (
+                selection.confidence
+                if selection.notes and selection.source == RMVPE_SOURCE_TYPE
+                else None
+            )
             report(
                 f"dual-source selection: {selection.source} (agreement {selection.agreement:.3f})"
             )
+
+    if transcription is not None and transcription.notes:
+        # Post-v1 source-cue: per-note rendered velocity from source PCM
+        # onset energy (segment-local chunk), preserving syllable/BP
+        # accent patterns the lead/bass voices previously ignored.
+        vels = velocities_from_pcm(transcription.notes, chunk, sr)
+        transcription = replace(
+            transcription,
+            notes=tuple(
+                replace(note, velocity=vel)
+                for note, vel in zip(transcription.notes, vels, strict=True)
+            ),
+        )
 
     bass_agreement: float | None = None
     key_disagreement = False
@@ -687,6 +742,15 @@ def _build_sidecar(
             bar_phase_s=winner.bar_phase_s,
         )
         record.melody_confidence = melody_confidence_score(transcription, segment_duration_s)
+        if selection_confidence is not None:
+            # Post-v1 source-cue: the BP-shaped score penalises a monophonic
+            # RMVPE syllable line twice over (coverage: syllables are
+            # legitimately sparse; dominant share: BP polyphony terms do
+            # not apply), collapsing syllabic vocal lines to chord-tone even when
+            # the syllable line is strong. The dual-source selection
+            # confidence (duration-weighted voicing boosted by BP
+            # agreement) is the right estimator for this line.
+            record.melody_confidence = selection_confidence
         contour_f0, contour_voiced = contour_from_sidecar(contour_to_sidecar(transcription))
         record.contour_f0_hz = list(contour_f0)
         record.contour_voiced = list(contour_voiced)
@@ -700,6 +764,19 @@ def _build_sidecar(
         )
         winner = flux
         phrase = postprocess(())
+
+    # Post-v1 source-cue: source-derived percussion cues on the winner's
+    # tempo grid (works for both transcription branches).
+    store_segment_percussion(
+        record,
+        segment_percussion(
+            chunk,
+            sr=sr,
+            tempo_bpm=winner.tempo_bpm,
+            bar_phase_s=winner.bar_phase_s,
+            duration_s=segment_duration_s,
+        ),
+    )
 
     grid = confidence_grid(
         melody_confidence=record.melody_confidence,
