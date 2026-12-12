@@ -3113,6 +3113,7 @@ def detect_vocal_led(analysis: CoarseAnalysis) -> VocalLedEstimate:
 # identities. Starter pins; calibration owner: post-v1 syllable-beat fixture.
 __all__ += [
     "PERC_BANDS_HZ",
+    "PERC_HIGH_MAX_PER_BAR",
     "PERC_REF_PERCENTILE",
     "PERC_THRESHOLD_FRAC",
     "PERC_VELOCITY_FLOOR",
@@ -3131,6 +3132,10 @@ PERC_NOVERLAP = 768
 PERC_REF_PERCENTILE = 90.0
 PERC_THRESHOLD_FRAC = 0.5
 PERC_VELOCITY_FLOOR = 0.25
+# Hat thinning (issue #174): produced tracks repeat identical hat
+# samples, so a peak-fraction threshold alone keeps every step. Cap
+# high-band cues to the strongest few per bar (ties -> earlier step).
+PERC_HIGH_MAX_PER_BAR = 6
 
 
 @dataclass(frozen=True)
@@ -3161,7 +3166,9 @@ def segment_percussion(
     ``PERC_THRESHOLD_FRAC`` of the band's ``PERC_REF_PERCENTILE``
     step peak; velocity is that ratio mapped into
     ``[PERC_VELOCITY_FLOOR, 1.0]``. Event starts are the grid step
-    times clipped to [0, duration). Silent/short input returns ().
+    times clipped to [0, duration). High-band cues are additionally
+    capped to ``PERC_HIGH_MAX_PER_BAR`` strongest per bar (#174).
+    Silent/short input returns ().
     """
     if sr != SAMPLE_RATE:
         raise ValueError(f"segment_percussion expects sr={SAMPLE_RATE}, got sr={sr!r}")
@@ -3234,7 +3241,18 @@ def segment_percussion(
             events.append(PercussionEvent(start=float(start), kind=kind, velocity=velocity))
     kind_order = {kind: i for i, (kind, _, _) in enumerate(PERC_BANDS_HZ)}
     events.sort(key=lambda e: (e.start, kind_order.get(e.kind, 99)))
-    return tuple(events)
+    high_by_bar: dict[int, list[PercussionEvent]] = {}
+    kept: list[PercussionEvent] = []
+    for event in events:
+        if event.kind == "high":
+            bar_index = math.floor((event.start - bar_phase_s) / bar_s)
+            high_by_bar.setdefault(bar_index, []).append(event)
+        else:
+            kept.append(event)
+    for group in high_by_bar.values():
+        kept.extend(sorted(group, key=lambda e: (-e.velocity, e.start))[:PERC_HIGH_MAX_PER_BAR])
+    kept.sort(key=lambda e: (e.start, kind_order.get(e.kind, 99)))
+    return tuple(kept)
 
 
 def store_segment_percussion(segment: "Segment", events: tuple[PercussionEvent, ...]) -> "Segment":
