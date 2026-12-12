@@ -128,6 +128,7 @@ from musso.synth.voices import (
     render_hiss,
     render_lead,
     render_pad,
+    render_percussion,
 )
 
 __all__ = [
@@ -237,6 +238,7 @@ __all__ = [
     "render_loop",
     "render_master",
     "render_pad",
+    "render_percussion",
     "render_range",
     "render_track",
     "seam_metrics",
