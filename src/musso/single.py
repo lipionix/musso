@@ -100,8 +100,10 @@ from musso.transcription import (
     ProcessedLine,
     contour_from_sidecar,
     contour_to_sidecar,
+    dual_source_agreement,
     notes_from_rmvpe_syllables,
     postprocess,
+    rmvpe_model_path,
     select_dual_source,
     transcribe,
     transcribe_rmvpe,
@@ -121,6 +123,13 @@ __all__ = [
 ]
 
 FALLBACK_SEGMENT_S = 24.0  # >=32 s with an empty A2 search: first 24 s (V0 wiring)
+# Post-v1 (#174) RMVPE-confirmation gate for tracks the spectral
+# producer missed: accept the syllable line only with contour
+# evidence (starter pins).
+VOCAL_GATE_VOICED_MIN = 0.30
+VOCAL_GATE_AGREEMENT_MIN = 0.25
+VOCAL_GATE_MIN_SYLLABLES = 4
+VOCAL_GATE_RATIO_MIN = 0.12  # above the #157 pure-sine zone (<=0.12)
 USER_SEGMENT_MIN_S = 8.0  # DESIGN segment span floor; short tracks clamp to whole file
 _PHRASE_KEY = "r4_phrase"
 _PITCH_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
@@ -329,6 +338,7 @@ def _build_custom_segment(
         record,
         key=head.key,
         vocal_led_fired=head.vocal_led_fired,
+        vocal_led_ratio=head.vocal_led_ratio,
         say=say,
         report_stream=report_stream,
         progress=progress,
@@ -727,6 +737,7 @@ class _WholeTrackHead:
     coarse: CoarseAnalysis
     key: WholeTrackKeyAnalysis
     vocal_led_fired: bool
+    vocal_led_ratio: float
     tonic_fallback: bool
 
 
@@ -794,6 +805,7 @@ def _whole_track_head(
         coarse=coarse,
         key=key,
         vocal_led_fired=vocal_led.fired,
+        vocal_led_ratio=vocal_led.median_peak_ratio,
         tonic_fallback=tonic_fallback,
     )
 
@@ -863,6 +875,7 @@ def _build_sidecar(
         record,
         key=head.key,
         vocal_led_fired=head.vocal_led_fired,
+        vocal_led_ratio=head.vocal_led_ratio,
         say=say,
         report_stream=report_stream,
         progress=progress,
@@ -883,6 +896,7 @@ def _segment_tail(
     *,
     key: WholeTrackKeyAnalysis,
     vocal_led_fired: bool,
+    vocal_led_ratio: float = 0.0,
     say: Callable[[str], None],
     report_stream: TextIO | None = None,
     progress: Callable[[str], None] | None = None,
@@ -907,7 +921,7 @@ def _segment_tail(
     with _stage(progress, stem, "transcription"):
         _slow_stage_hook()
         transcription = transcribe(chunk, sr, report=report_stream)
-        if vocal_led_fired and transcription is not None:
+        if transcription is not None and (vocal_led_fired or rmvpe_model_path().is_file()):
             # Dual-source selection (#157/#27): BP posteriorgram/stats stay
             # (DESIGN §7 shared inference); only the note line is replaced
             # by the selection. RMVPE unavailable -> empty line -> selection
@@ -915,19 +929,48 @@ def _segment_tail(
             # RMVPE line is segmented into syllables (voicing-gap splits +
             # per-syllable bends) instead of pitch-jump notes, so same-pitch
             # flow keeps its syllable onsets instead of merging into bars.
+            # Post-v1 (#174): when the spectral producer did not fire but
+            # RMVPE weights are present, the syllable line must pass an
+            # evidence gate (voiced fraction + BP agreement + syllable
+            # count) before it replaces the BP line.
             rmvpe = transcribe_rmvpe(chunk, sr, report=report_stream)
             if rmvpe is None:
                 rm_notes = ()
             else:
                 rm_notes = notes_from_rmvpe_syllables(rmvpe.contour.f0_hz, rmvpe.contour.voicing)
-            selection = select_dual_source(transcription.notes, rm_notes, vocal_led=True)
-            transcription = replace(transcription, notes=selection.notes)
-            selection_confidence = (
-                selection.confidence
-                if selection.notes and selection.source == RMVPE_SOURCE_TYPE
-                else None
-            )
-            say(f"dual-source selection: {selection.source} (agreement {selection.agreement:.3f})")
+            accepted = rmvpe is not None and bool(rm_notes)
+            if accepted and not vocal_led_fired:
+                assert rmvpe is not None
+                f0_track = rmvpe.contour.f0_hz
+                voiced_frac = float(np.mean(f0_track > 0.0)) if f0_track.size else 0.0
+                gate_agreement = dual_source_agreement(transcription.notes, rm_notes)
+                accepted = (
+                    voiced_frac >= VOCAL_GATE_VOICED_MIN
+                    and gate_agreement >= VOCAL_GATE_AGREEMENT_MIN
+                    and len(rm_notes) >= VOCAL_GATE_MIN_SYLLABLES
+                    and vocal_led_ratio > VOCAL_GATE_RATIO_MIN
+                )
+                if not accepted:
+                    say(
+                        "vocal gate: RMVPE syllable line rejected "
+                        f"(voiced {voiced_frac:.2f}, agreement {gate_agreement:.2f}, "
+                        f"syllables {len(rm_notes)}, ratio {vocal_led_ratio:.2f}); "
+                        "keeping Basic Pitch line"
+                    )
+            if accepted or vocal_led_fired:
+                selection = select_dual_source(
+                    transcription.notes, rm_notes if accepted else (), vocal_led=True
+                )
+                transcription = replace(transcription, notes=selection.notes)
+                selection_confidence = (
+                    selection.confidence
+                    if selection.notes and selection.source == RMVPE_SOURCE_TYPE
+                    else None
+                )
+                say(
+                    f"dual-source selection: {selection.source} "
+                    f"(agreement {selection.agreement:.3f})"
+                )
 
     if transcription is not None and transcription.notes:
         # Post-v1 source-cue: per-note rendered velocity from source PCM
