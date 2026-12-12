@@ -140,6 +140,32 @@ class Slot:
                 raise _fail(f"{p}.extensions[{i}]", f"must be a non-empty str, got {e!r}")
 
 
+PERC_KINDS = ("low", "mid", "high")
+
+
+@dataclass(frozen=True)
+class PercEvent:
+    """One source-derived percussion cue (post-v1 source-cue bus).
+
+    ``kind`` is the spectral band the cue was detected in ("low" /
+    "mid" / "high"), not a claimed drum identity; ``velocity`` in
+    [0, 1] is its rendered amplitude.
+    """
+
+    start: float
+    kind: str
+    velocity: float = 1.0
+
+    def __post_init__(self) -> None:
+        self.validate("percussion")
+
+    def validate(self, p: str) -> None:
+        _num(f"{p}.start", self.start, 0.0)
+        if self.kind not in PERC_KINDS:
+            raise _fail(f"{p}.kind", f"must be one of {PERC_KINDS}, got {self.kind!r}")
+        _num(f"{p}.velocity", self.velocity, 0.0, 1.0)
+
+
 @dataclass(frozen=True)
 class Gains:
     pad: float = 1.0
@@ -148,12 +174,15 @@ class Gains:
     hiss: float = 1.0
     trim_db: float = 0.0
     common_db: float = 0.0
+    # Post-v1 source-cue: percussion bus gain (additive; default 1.0
+    # keeps every legacy Gains construction valid).
+    perc: float = 1.0
 
     def __post_init__(self) -> None:
         self.validate("gains")
 
     def validate(self, p: str) -> None:
-        for name in ("pad", "lead", "bass", "hiss"):
+        for name in ("pad", "lead", "bass", "hiss", "perc"):
             _num(f"{p}.{name}", getattr(self, name), 0.0)
         _num(f"{p}.trim_db", self.trim_db)
         _num(f"{p}.common_db", self.common_db)
@@ -222,6 +251,16 @@ def _check_notes(p: str, notes: tuple[NoteEvent, ...] | None) -> None:
         _num(f"{p}[{i}].duration", n.duration, 0.0)
         _int(f"{p}[{i}].midi", n.midi, 0, 127)
         _num(f"{p}[{i}].confidence", n.confidence, 0.0, 1.0)
+        _num(f"{p}[{i}].velocity", n.velocity, 0.0, 1.0)
+        _num(f"{p}[{i}].bend_start_st", n.bend_start_st, -12.0, 12.0)
+        _num(f"{p}[{i}].bend_end_st", n.bend_end_st, -12.0, 12.0)
+
+
+def _check_perc(p: str, events: tuple[PercEvent, ...] | None) -> None:
+    if events is None:
+        return
+    for i, e in enumerate(events):
+        e.validate(f"{p}[{i}]")
 
 
 def _validate_grid_fields(
@@ -292,6 +331,11 @@ class SegmentSchedule:
     melody_source: str | None = None
     harmony_source: str | None = None
     rung: str | None = None
+    # Post-v1 source-cue additions (all defaulted: legacy constructions
+    # and renders stay valid/bit-identical when unset).
+    percussion: tuple[PercEvent, ...] | None = None
+    lead_duty: float = 0.25
+    hiss_drift_depth: float = 0.0
 
     def __post_init__(self) -> None:
         _hex64("pcm_hash", self.pcm_hash)
@@ -322,6 +366,11 @@ class SegmentSchedule:
         _int("drift_cycles", self.drift_cycles, 1)
         _num("breath_gap_s", self.breath_gap_s, 0.0)
         _check_notes("bells", self.bells)
+        _check_perc("percussion", self.percussion)
+        _num("lead_duty", self.lead_duty, 0.0, 1.0)
+        if float(self.lead_duty) not in (0.125, 0.25, 0.5):
+            raise _fail("lead_duty", f"must be one of (0.125, 0.25, 0.5), got {self.lead_duty!r}")
+        _num("hiss_drift_depth", self.hiss_drift_depth, 0.0, 1.0)
         resolved_rung = _validate_grid_fields(self.melody_source, self.harmony_source, self.rung)
         if (
             resolved_rung is not None
@@ -390,6 +439,18 @@ def _loop_durations_s() -> tuple[float, float]:
 # unpinned, owned by R1/S5 at implementation; pinned here as the
 # starter (calibration V2/V6).
 DRIFT_CYCLES_PER_LOOP = 1
+# Post-v1 source-cue: hiss-gain drift depth (DESIGN sketched +-22%; the
+# synth voices module carries the same recipe pin for direct callers).
+HISS_DRIFT_DEPTH = 0.22
+# Post-v1 source-cue lead timbre from segment brightness (starter pins):
+# darkness interpolates 0.45..0.95 in log2(centroid) over 700..2800 Hz;
+# duty steps 0.125 / 0.25 / 0.5 below 1200 Hz / 2200 Hz.
+LEAD_CENTROID_DARK_LO_HZ = 700.0
+LEAD_CENTROID_DARK_HI_HZ = 2800.0
+LEAD_CENTROID_DARK_LO = 0.45
+LEAD_CENTROID_DARK_HI = 0.95
+LEAD_DUTY_NARROW_MAX_HZ = 1200.0
+LEAD_DUTY_WIDE_MIN_HZ = 2200.0
 _TONIC_REGISTER_CENTRE_MIDI = 74.0  # lead band (69..79) centre, fallback
 
 # --- R3 (issue #45): contour lead + generic bells ---------------------------
@@ -479,6 +540,27 @@ def _preset_sequences(mode: str) -> tuple[tuple[int, ...], ...]:
     if mode == "major":
         return (PRESET_MAJOR_OFFSETS,)
     return (PRESET_MINOR_OFFSETS, PRESET_ANDALUSIAN_OFFSETS)
+
+
+def _lead_timbre(centroid_hz: float | None) -> tuple[float, float]:
+    """(lead_darkness, lead_duty) from segment brightness (starter pins).
+
+    No/invalid centroid keeps the v1 defaults (0.6, 0.25).
+    """
+    if centroid_hz is None or not math.isfinite(centroid_hz) or centroid_hz <= 0.0:
+        return (0.6, 0.25)
+    frac = math.log2(centroid_hz / LEAD_CENTROID_DARK_LO_HZ) / math.log2(
+        LEAD_CENTROID_DARK_HI_HZ / LEAD_CENTROID_DARK_LO_HZ
+    )
+    frac = min(1.0, max(0.0, frac))
+    darkness = LEAD_CENTROID_DARK_LO + (LEAD_CENTROID_DARK_HI - LEAD_CENTROID_DARK_LO) * frac
+    if centroid_hz < LEAD_DUTY_NARROW_MAX_HZ:
+        duty = 0.125
+    elif centroid_hz < LEAD_DUTY_WIDE_MIN_HZ:
+        duty = 0.25
+    else:
+        duty = 0.5
+    return (float(darkness), duty)
 
 
 def _unit_roots(
@@ -641,8 +723,30 @@ def _repeat_per_unit(
                     duration=note.duration,
                     midi=note.midi,
                     confidence=note.confidence,
+                    velocity=note.velocity,
+                    bend_start_st=note.bend_start_st,
+                    bend_end_st=note.bend_end_st,
                 )
             )
+    return tuple(out)
+
+
+def _repeat_perc_per_unit(
+    events: tuple[PercEvent, ...],
+    *,
+    unit_s: float,
+    repeats: int,
+    loop_s: float,
+) -> tuple[PercEvent, ...]:
+    """Identical percussion cues each unit, at unit starts."""
+    out: list[PercEvent] = []
+    for unit_index in range(repeats):
+        offset = unit_index * unit_s
+        for event in events:
+            start = offset + event.start
+            if start >= loop_s:
+                continue
+            out.append(PercEvent(start=start, kind=event.kind, velocity=event.velocity))
     return tuple(out)
 
 
@@ -946,8 +1050,9 @@ def plan_track(
     Segment: A2's chosen record when present, else rank-1 by score.
     Slots: A5 half-bar hints merged to 1-bar slots (dominant root by
     salience x duration; preset-prior/rotation tie-breaks) for the
-    first A4b unit, repeated over the whole loop at ``start_bar``
-    0, 1, 2, ... Loop: unit repeated ``n`` times, total >= 32 s,
+    full segment's bars (post-v1: unit = max(A4 unit, segment bars)),
+    repeated over the whole loop at ``start_bar`` 0, 1, 2, ... Loop:
+    unit repeated ``n`` times, total >= 32 s,
     closest to 64 s; exact length ``n`` x unit samples via
     :attr:`SegmentSchedule.loop_length_samples`. Melody/bassline:
     identical phrase at each unit start (never stretched, notes kept
@@ -986,6 +1091,12 @@ def plan_track(
     unit_bars = segment.unit_bars
 
     bar_s = 4.0 * 60.0 / tempo_bpm
+    # Post-v1 source-cue: the loop unit is the full segment's bars (at
+    # least the A4 sidecar unit), so progression, phrase, bassline and
+    # percussion follow the whole chosen segment instead of only its
+    # first 4/8 bars repeated. Ceil keeps unit_s >= segment length.
+    segment_len_s = float(segment.end_s - segment.start_s)
+    unit_bars = max(unit_bars, math.ceil(segment_len_s / bar_s - 1e-9))
     unit_s = unit_bars * bar_s
     unit_samples = _js_round(unit_s * sr)
     if unit_samples <= 0:
@@ -1072,6 +1183,17 @@ def plan_track(
         else ()
     )
 
+    perc_notes: tuple[PercEvent, ...] = ()
+    if segment.percussion:
+        within_unit_perc = tuple(
+            PercEvent(start=float(row[0]), kind=str(row[1]), velocity=float(row[2]))
+            for row in segment.percussion
+            if float(row[0]) < unit_s
+        )
+        perc_notes = _repeat_perc_per_unit(
+            within_unit_perc, unit_s=unit_s, repeats=repeats, loop_s=loop_s
+        )
+
     bass_notes: tuple[NoteEvent, ...] = ()
     if segment.bassline:
         within_unit = tuple(
@@ -1126,4 +1248,8 @@ def plan_track(
         melody_source=melody_source,
         harmony_source=harmony_source,
         rung=rung,
+        percussion=perc_notes if perc_notes else None,
+        lead_darkness=_lead_timbre(segment.centroid_hz)[0],
+        lead_duty=_lead_timbre(segment.centroid_hz)[1],
+        hiss_drift_depth=HISS_DRIFT_DEPTH,
     )
